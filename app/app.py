@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""可乐阅读 kele：飞牛 FnOS 原生电子书/漫画阅读应用。
+"""可乐阅读 kele-reader：飞牛 FnOS 原生电子书/漫画阅读应用。
 
 书架 + 阅读器，跑在 NAS 上，手机/电脑用浏览器在局域网内打开。
 支持 PDF（漫画主力）、EPUB、TXT、AZW3 四种格式，**不设文件大小
@@ -55,7 +55,7 @@ sys.path.insert(0, VENDOR_DIR)
 sys.path.insert(0, APP_DIR)
 
 VERSION = "1.0.7"
-APPNAME = "kele"
+APPNAME = "kele-reader"
 DEFAULT_PORT = 18090
 SESSION_COOKIE = "kele_session"
 SESSION_TTL = 30 * 24 * 3600  # 会话有效期 30 天
@@ -417,7 +417,7 @@ def scan_books(force=False):
         try:
             os.listdir(folder)
         except OSError as exc:
-            error = "书库文件夹打不开（%s）。请在飞牛文件管理里给 kele 账号该文件夹的读取权限。" % exc
+            error = "书库文件夹打不开（%s）。请在飞牛文件管理里给 kele-reader 账号该文件夹的读取权限。" % exc
     if not error:
         for root, dirs, files in os.walk(folder):
             dirs[:] = sorted(d for d in dirs if not d.startswith("."))
@@ -503,7 +503,7 @@ def folder_status():
         os.listdir(folder)
     except OSError as exc:
         return False, ("书库文件夹打不开（%s）。请在飞牛文件管理里给 "
-                       "kele 账号该文件夹的读取权限。" % exc)
+                       "kele-reader 账号该文件夹的读取权限。" % exc)
     return True, ""
 
 
@@ -1268,7 +1268,7 @@ class Handler(BaseHTTPRequestHandler):
         except BrokenPipeError:
             pass
         except Exception as exc:  # noqa: BLE001 - never crash a request
-            sys.stderr.write("kele: request %s %s failed: %r\n"
+            sys.stderr.write("kele-reader: request %s %s failed: %r\n"
                              % (self.command, self.path, exc))
             try:
                 send_json(self, {"ok": False, "error": str(exc)},
@@ -1589,7 +1589,7 @@ def main():
     server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
     server.daemon_threads = True
     cfg = get_config_copy()
-    print("kele %s listening on 0.0.0.0:%d data=%s books=%s"
+    print("kele-reader %s listening on 0.0.0.0:%d data=%s books=%s"
           % (VERSION, port, DATA_DIR,
              cfg.get("book_folder") or "(未设置)"), flush=True)
     try:

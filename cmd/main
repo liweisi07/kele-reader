@@ -1,5 +1,5 @@
 #!/bin/sh
-# kele lifecycle: main start | stop | status
+# kele-reader lifecycle: main start | stop | status
 # Exit codes (fnOS contract): start/stop 0 ok, 1 failed;
 # status 0 running, 3 not running, 1 unknown action.
 # Data lives in TRIM_PKGVAR (persistent) when provided.
@@ -17,7 +17,7 @@ else
 fi
 
 DATA_DIR="${KELE_DATA_DIR:-${TRIM_PKGVAR:-$APPDEST/data}}"
-PIDFILE="$DATA_DIR/kele.pid"
+PIDFILE="$DATA_DIR/kele-reader.pid"
 LOGFILE="$DATA_DIR/app.log"
 PORT="${wizard_port:-${TRIM_SERVICE_PORT:-18090}}"
 
@@ -38,9 +38,9 @@ find_python() {
 fail() {
     msg="$1"
     if [ -n "$TRIM_TEMP_LOGFILE" ]; then
-        echo "kele: $msg" >> "$TRIM_TEMP_LOGFILE" 2>/dev/null
+        echo "kele-reader: $msg" >> "$TRIM_TEMP_LOGFILE" 2>/dev/null
     fi
-    echo "kele: $msg" >&2
+    echo "kele-reader: $msg" >&2
     exit 1
 }
 
