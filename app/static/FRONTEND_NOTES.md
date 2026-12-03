@@ -7,7 +7,7 @@
 | `index.html` | 书架页：顶栏（可乐阅读 / 设置 / 重新扫描）、继续阅读条、设置卡片、搜索框、书格 |
 | `shelf.js` | 书架逻辑：拉书库、渲染、继续阅读、搜索、重新扫描、保存书库路径、懒生成 PDF 封面 |
 | `reader.html` | 阅读器页骨架：顶栏（‹ 书架 / 标题 / 格式徽标）、viewer、底部工具栏 |
-| `reader.js` | 阅读器逻辑：PDF / EPUB / TXT / AZW3 四种格式 + 进度恢复与保存 |
+| `reader.js` | 阅读器逻辑：PDF / EPUB / TXT / AZW3 / 图片文件夹五种格式 + 进度恢复与保存 |
 | `style.css` | 两页共享样式，移动优先，内容最大宽 720px，点按目标 ≥44px |
 | `manifest.webmanifest` | PWA 清单（name/short_name 可乐阅读，standalone，主题色 #101828） |
 | `sw.js` | Service Worker，缓存名 `kele-v1` |
@@ -26,8 +26,9 @@
 - `GET /api/settings` / `POST /api/settings`（`{"book_folder"}`）
 - `POST /api/rescan`
 - `GET /api/azw3/<id>/` 及 `/api/azw3/<id>/res/<name>`（iframe 同源加载）
+- `GET /api/imgbook/<id>/pages`（页清单 `{"pages": [...], "total": n}`）、`GET /api/imgbook/<id>/page/<n>`（第 n 页图片，n 从 0 起）、`GET /api/cover/<id>`（图片书的封面就是第一页）
 
-进度 `loc` 语义按合同：PDF=页码（1 起）、EPUB=CFI、TXT=字符偏移、AZW3=滚动比例 0..1。
+进度 `loc` 语义按合同：PDF=页码（1 起）、EPUB=CFI、TXT=字符偏移、AZW3=滚动比例 0..1、图片书=页码（1 起）。
 
 ## 验证状态（2026-11-09 更新）
 

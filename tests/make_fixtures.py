@@ -179,11 +179,35 @@ def make_txt(path, encoding, chars=60000):
           % (path, os.path.getsize(path), encoding))
 
 
+def make_imgbook(path):
+    """图片文件夹当一本漫画：3 张散图，文件名 001/002/010，
+    专测自然排序（字典排会把 010 排到 002 前面）。"""
+    from PIL import Image, ImageDraw
+    os.makedirs(path, exist_ok=True)
+    specs = [("001.jpg", "JPEG", (200, 60, 60)),
+             ("002.png", "PNG", (60, 120, 60)),
+             ("010.jpg", "JPEG", (60, 60, 200))]
+    for name, fmt, color in specs:
+        img = Image.new("RGB", (400, 600), color)
+        draw = ImageDraw.Draw(img)
+        draw.text((150, 280), name, fill=(255, 255, 255))
+        img.save(os.path.join(path, name), fmt)
+        print("wrote %s" % os.path.join(path, name))
+
+
 def main():
     for sub in ("漫画", "小说"):
         os.makedirs(os.path.join(ROOT, sub), exist_ok=True)
     make_big_pdf(os.path.join(ROOT, "漫画", "测试漫画-大文件.pdf"))
     make_small_pdf(os.path.join(ROOT, "漫画", "测试漫画-小.pdf"))
+    make_imgbook(os.path.join(ROOT, "漫画", "图片漫画"))
+    # 空文件夹和只有非图片文件的文件夹都不是书。
+    os.makedirs(os.path.join(ROOT, "漫画", "空文件夹"), exist_ok=True)
+    not_book = os.path.join(ROOT, "漫画", "不是书")
+    os.makedirs(not_book, exist_ok=True)
+    with open(os.path.join(not_book, "readme.md"), "w",
+              encoding="utf-8") as fh:
+        fh.write("# 不是书\n")
     make_epub(os.path.join(ROOT, "小说", "测试小说.epub"))
     make_txt(os.path.join(ROOT, "小说", "测试文章.txt"), "utf-8")
     make_txt(os.path.join(ROOT, "小说", "测试文章-GBK.txt"), "gbk")

@@ -76,7 +76,10 @@
     });
   }
 
-  function fmtBadge(fmt) { return (fmt || '').toUpperCase(); }
+  function fmtBadge(fmt) {
+    if ((fmt || '').toLowerCase() === 'img') return '图片';
+    return (fmt || '').toUpperCase();
+  }
 
   /* ---------- 加载书库 / 进度 ---------- */
   function loadBooks() {
@@ -135,13 +138,13 @@
 
   /* ---------- 进度口径（与阅读器一致） ---------- */
   // 返回 0..100 的百分比；算不出来的返回 null（不显示进度条）。
-  // PDF/TXT：loc/total；EPUB/AZW3：loc 是 0..1 的滚动小数。
+  // PDF/TXT/图片：loc/total；EPUB/AZW3：loc 是 0..1 的滚动小数。
   // 旧版 EPUB 存的是 CFI 字符串，算不出百分比，返回 null。
   function progressPct(book, p) {
     if (!p) return null;
     var fmt = (book.format || '').toLowerCase();
     var loc = p.loc, total = p.total;
-    if (fmt === 'pdf' || fmt === 'txt') {
+    if (fmt === 'pdf' || fmt === 'txt' || fmt === 'img') {
       if (typeof loc !== 'number' || typeof total !== 'number' || total <= 0) return null;
       return Math.max(0, Math.min(100, Math.round(loc / total * 100)));
     }
@@ -156,7 +159,7 @@
   function formatPosition(p, fmt) {
     fmt = (fmt || '').toLowerCase();
     var loc = p.loc, total = p.total;
-    if (fmt === 'pdf' && typeof loc === 'number') {
+    if ((fmt === 'pdf' || fmt === 'img') && typeof loc === 'number') {
       return total ? ('第 ' + loc + ' / ' + total + ' 页') : ('第 ' + loc + ' 页');
     }
     if (fmt === 'txt' && typeof loc === 'number') {
@@ -293,7 +296,9 @@
       '<div class="cover">' + coverHtml + '</div>' +
       '<div class="meta"><div class="t">' + esc(b.title || '未命名') + '</div>' +
       '<div class="sub"><span class="badge ' + esc((b.format || '').toLowerCase()) + '">' + esc(fmtBadge(b.format)) + '</span>' +
-      '<span>' + esc(b.size_text || '') + '</span></div>' + folderHtml + progHtml + '</div></div>';
+      '<span>' + esc(b.size_text || '') + '</span>' +
+      ((b.format === 'img' && b.pages) ? ('<span>共 ' + b.pages + ' 页</span>') : '') +
+      '</div>' + folderHtml + progHtml + '</div></div>';
   }
 
   function renderGrid() {

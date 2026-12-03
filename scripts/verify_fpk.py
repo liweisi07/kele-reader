@@ -110,7 +110,7 @@ def main():
         "manifest fields",
         manifest.get("platform") == platform
         and manifest.get("service_port") == "18090"
-        and manifest.get("appname") == "kele"
+        and manifest.get("appname") == "kele-reader"
         and manifest.get("source") == "thirdparty",
         str(manifest),
     )

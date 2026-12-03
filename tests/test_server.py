@@ -29,6 +29,43 @@ sys.path.insert(0, os.path.join(ROOT, "app", "vendor"))
 import app as appmod  # noqa: E402
 
 
+# Path validation (1.0.7) only accepts /vol<N> folders, so stage the
+# fixtures under a fake volume to exercise the real validator.
+# Created at /vol1/kele-test-fixtures and removed after the run;
+# if /vol1 cannot be created (non-root), fall back to allowing the
+# fixtures dir directly via a test-only validator wrapper.
+_FAKE_VOL = "/vol1/kele-test-fixtures"
+_vol1_existed = os.path.isdir("/vol1")
+try:
+    if os.path.isdir(FIXTURES):
+        shutil.copytree(FIXTURES, _FAKE_VOL, dirs_exist_ok=True)
+    else:
+        os.makedirs(_FAKE_VOL, exist_ok=True)
+except OSError:
+    _FAKE_VOL = None
+if _FAKE_VOL is None:
+    _real_validate = appmod.validate_book_folder
+
+    def _validate_allow_fixtures(folder):
+        if folder and os.path.realpath(folder) == os.path.realpath(FIXTURES):
+            return os.path.realpath(folder), ""
+        return _real_validate(folder)
+
+    appmod.validate_book_folder = _validate_allow_fixtures
+BOOK_FOLDER = _FAKE_VOL if _FAKE_VOL else FIXTURES
+
+
+def _cleanup_fake_vol():
+    if _FAKE_VOL:
+        shutil.rmtree(_FAKE_VOL, ignore_errors=True)
+        if (not _vol1_existed and os.path.isdir("/vol1")
+                and not os.listdir("/vol1")):
+            try:
+                os.rmdir("/vol1")
+            except OSError:
+                pass
+
+
 class FakeHandler:
     """Minimal stand-in for BaseHTTPRequestHandler (Range tests)."""
 
@@ -56,7 +93,7 @@ class FakeHandler:
 
 def scan():
     with appmod._config_lock:
-        appmod._config["book_folder"] = FIXTURES
+        appmod._config["book_folder"] = BOOK_FOLDER
     books, error = appmod.scan_books(force=True)
     assert error == "", error
     return books
@@ -65,10 +102,10 @@ def scan():
 class TestScan(unittest.TestCase):
     def test_finds_all_books(self):
         books = scan()
-        self.assertEqual(len(books), 8)
+        self.assertEqual(len(books), 9)
         formats = sorted(b["format"] for b in books)
         self.assertEqual(formats,
-                         ["azw3", "epub", "mobi", "pdf", "pdf",
+                         ["azw3", "epub", "img", "mobi", "pdf", "pdf",
                           "txt", "txt", "txt"])
 
     def test_mobi_listed(self):
@@ -102,17 +139,151 @@ class TestScan(unittest.TestCase):
 
     def test_missing_folder_error(self):
         with appmod._config_lock:
-            appmod._config["book_folder"] = "/nonexistent/kele"
+            appmod._config["book_folder"] = "/vol1/kele-missing"
         books, error = appmod.scan_books(force=True)
         self.assertEqual(books, [])
         self.assertIn("不存在", error)
 
     def test_folder_status(self):
         with appmod._config_lock:
-            appmod._config["book_folder"] = FIXTURES
+            appmod._config["book_folder"] = BOOK_FOLDER
         readable, error = appmod.folder_status()
         self.assertTrue(readable)
         self.assertEqual(error, "")
+
+
+@unittest.skipIf(_FAKE_VOL is None, "no fake /vol1 available")
+class TestValidateFolder(unittest.TestCase):
+    """POST /api/settings path validation (1.0.7 review fix)."""
+
+    def test_empty_means_unset(self):
+        self.assertEqual(appmod.validate_book_folder(""), ("", ""))
+        self.assertEqual(appmod.validate_book_folder("   "), ("", ""))
+
+    def test_relative_rejected(self):
+        _, error = appmod.validate_book_folder("relative/path")
+        self.assertIn("绝对路径", error)
+
+    def test_etc_rejected(self):
+        _, error = appmod.validate_book_folder("/etc")
+        self.assertIn("存储卷", error)
+
+    def test_traversal_rejected(self):
+        _, error = appmod.validate_book_folder("/vol1/a/../../etc")
+        self.assertIn("存储卷", error)
+
+    def test_volume_prefix_spoof_rejected(self):
+        _, error = appmod.validate_book_folder("/volume-fake/x")
+        self.assertIn("存储卷", error)
+        _, error = appmod.validate_book_folder("/vol1-share/x")
+        self.assertIn("存储卷", error)
+
+    def test_symlink_escape_rejected(self):
+        link = os.path.join(_FAKE_VOL, "link-to-etc")
+        if os.path.islink(link) or os.path.exists(link):
+            os.unlink(link)
+        os.symlink("/etc", link)
+        _, error = appmod.validate_book_folder(link)
+        self.assertIn("存储卷", error)
+        os.unlink(link)
+
+    def test_good_folder_accepted_and_canonical(self):
+        canonical, error = appmod.validate_book_folder(
+            _FAKE_VOL + "/../kele-test-fixtures")
+        self.assertEqual(error, "")
+        self.assertEqual(canonical, _FAKE_VOL)
+
+    def test_missing_folder_error(self):
+        _, error = appmod.validate_book_folder("/vol1/kele-missing")
+        self.assertIn("不存在", error)
+
+    def test_missing_volume_error(self):
+        _, error = appmod.validate_book_folder("/vol9/x")
+        self.assertIn("存储卷不存在", error)
+
+    def test_encoded_traversal_rejected(self):
+        _, error = appmod.validate_book_folder(
+            "/vol1/books/%2e%2e/%2e%2e/etc")
+        self.assertNotEqual(error, "")
+
+
+class TestImgBook(unittest.TestCase):
+    """图片文件夹当一本漫画（1.0.8 新增）。"""
+
+    def setUp(self):
+        self.books = scan()
+        img = [b for b in self.books if b["format"] == "img"]
+        self.assertEqual(len(img), 1)
+        self.img = img[0]
+
+    def test_img_folder_is_a_book(self):
+        self.assertEqual(self.img["title"], "图片漫画")
+        self.assertEqual(self.img["folder"], "漫画")
+        self.assertEqual(self.img["pages"], 3)
+        self.assertGreater(self.img["size"], 0)
+
+    def test_pages_natural_order(self):
+        # 001/002/010 按数字排；字典排会把 010 排到 002 前面。
+        self.assertEqual(appmod.imgbook_pages(self.img),
+                         ["001.jpg", "002.png", "010.jpg"])
+
+    def test_natural_key(self):
+        self.assertLess(appmod._natural_key("2.jpg"),
+                        appmod._natural_key("10.jpg"))
+        self.assertLess(appmod._natural_key("001.jpg"),
+                        appmod._natural_key("002.png"))
+
+    def test_page_path_and_serve(self):
+        path = appmod.imgbook_page_path(self.img, 0)
+        self.assertTrue(os.path.isfile(path))
+        self.assertTrue(path.endswith("001.jpg"))
+        handler = FakeHandler({})
+        appmod.send_file_range(handler, path, "image/jpeg")
+        self.assertEqual(handler.status, 200)
+        self.assertEqual(handler.wfile.getvalue()[:3], b"\xff\xd8\xff")
+        # 第 3 页是 PNG（002.png 在第 2 位）。
+        path2 = appmod.imgbook_page_path(self.img, 1)
+        self.assertTrue(path2.endswith("002.png"))
+        handler2 = FakeHandler({})
+        appmod.send_file_range(handler2, path2, "image/png")
+        self.assertEqual(handler2.status, 200)
+        self.assertEqual(handler2.wfile.getvalue()[:8],
+                         b"\x89PNG\r\n\x1a\n")
+        # 越界拒绝。
+        self.assertIsNone(appmod.imgbook_page_path(self.img, 3))
+        self.assertIsNone(appmod.imgbook_page_path(self.img, -1))
+        self.assertIsNone(appmod.imgbook_page_path(self.img, "0"))
+
+    def test_cover_is_first_page(self):
+        path = appmod.cover_path_for(self.img)
+        self.assertTrue(os.path.isfile(path))
+        self.assertTrue(path.endswith("001.jpg"))
+        public = appmod.public_book(self.img)
+        self.assertEqual(public["cover_url"],
+                         "/api/cover/%s" % self.img["id"])
+        self.assertNotIn("_pages", public)
+        self.assertNotIn("_path", public)
+
+    def test_empty_and_non_image_folders_not_books(self):
+        titles = {b["title"] for b in self.books}
+        self.assertNotIn("空文件夹", titles)
+        self.assertNotIn("不是书", titles)
+
+    @unittest.skipIf(_FAKE_VOL is None, "no fake /vol1 available")
+    def test_symlink_page_outside_skipped(self):
+        link = os.path.join(BOOK_FOLDER, "漫画", "图片漫画",
+                            "evil.jpg")
+        if os.path.islink(link) or os.path.exists(link):
+            os.unlink(link)
+        try:
+            os.symlink("/etc/passwd", link)
+            books = scan()
+            img = [b for b in books if b["format"] == "img"][0]
+            self.assertEqual(appmod.imgbook_pages(img),
+                             ["001.jpg", "002.png", "010.jpg"])
+        finally:
+            if os.path.islink(link):
+                os.unlink(link)
 
 
 class TestRange(unittest.TestCase):
@@ -553,4 +724,5 @@ if __name__ == "__main__":
     try:
         unittest.main(verbosity=2)
     finally:
+        _cleanup_fake_vol()
         shutil.rmtree(DATA_DIR, ignore_errors=True)

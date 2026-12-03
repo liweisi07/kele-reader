@@ -30,6 +30,13 @@
     </div>
     <div id="txt-content" class="txt-content"></div>
   </div>
+  <!-- 图片文件夹（JPG/PNG/GIF/WebP 一整个文件夹当一本漫画） -->
+  <div id="img-viewer" class="hidden">
+    <div class="page-slider hidden" id="img-slider-wrap">
+      <input type="range" id="img-slider" min="1" max="1" value="1" step="1" aria-label="翻页">
+    </div>
+    <div class="img-stage"><img id="img-page" alt=""></div>
+  </div>
   <!-- AZW3 -->
   <iframe id="azw3-frame" class="hidden" title="AZW3 阅读器"></iframe>
 </main>

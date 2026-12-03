@@ -116,8 +116,9 @@
         }
         if (!book) { showError('找不到这本书'); setTitle('找不到这本书'); return null; }
         setTitle(book.title || '未命名');
-        badgeEl.textContent = (book.format || '').toUpperCase();
-        badgeEl.classList.add((book.format || '').toLowerCase());
+        var fmt0 = (book.format || '').toLowerCase();
+        badgeEl.textContent = fmt0 === 'img' ? '图片' : fmt0.toUpperCase();
+        badgeEl.classList.add(fmt0);
         updateChapterNav();
         return apiFetch('/api/progress')
           .then(function (r) { return r.json().catch(function () { return {}; }); })
@@ -144,6 +145,7 @@
     loadingEl.classList.add('hidden');
     if (fmt === 'pdf') initPdf();
     else if (fmt === 'txt') initTxt();
+    else if (fmt === 'img') initImg();
     else if (fmt === 'azw3' || fmt === 'mobi') initAzw3();
     else showError('暂不支持这种格式');
   }
@@ -675,6 +677,65 @@
     if (save !== false) scheduleSave(txtPages[idx].start, txtTotalChars);
   }
 
+  /* ================= 图片文件夹 ================= */
+  // 一整个文件夹的散图当一本漫画：单页显示，上一页/下一页、滑块、
+  // 左右滑动都能翻页；进度按页码记（1 起，和 PDF 同一口径）。
+  var imgTotal = 0, imgCurrent = 1;   // 1-based 页码
+
+  function initImg() {
+    document.getElementById('img-viewer').classList.remove('hidden');
+    setPos('加载中…');
+    apiFetch('/api/imgbook/' + encodeURIComponent(bookId) + '/pages')
+      .then(function (r) { return r.json().catch(function () { return {}; }); })
+      .then(function (data) {
+        imgTotal = data.total || 0;
+        if (!imgTotal) { showError('这个文件夹里没有图片'); return; }
+        var start = 1;
+        if (typeof savedLoc === 'number' && savedLoc >= 1 && savedLoc <= imgTotal) start = savedLoc;
+        var slider = document.getElementById('img-slider');
+        slider.max = imgTotal;
+        document.getElementById('img-slider-wrap').classList.remove('hidden');
+        showImgPage(start, false);
+        document.body.setAttribute('data-test-img', String(imgTotal));
+      })
+      .catch(function (e) {
+        if (e && e.unauthorized) return;
+        showError('这本漫画打不开');
+      });
+  }
+
+  function showImgPage(num, save) {
+    num = Math.max(1, Math.min(imgTotal, num));
+    imgCurrent = num;
+    var img = document.getElementById('img-page');
+    img.src = '/api/imgbook/' + encodeURIComponent(bookId) + '/page/' + (num - 1);
+    img.alt = '第 ' + num + ' 页';
+    document.getElementById('img-slider').value = num;
+    setPos('第 ' + num + ' / ' + imgTotal + ' 页');
+    viewer.scrollTop = 0;
+    // 预载下一页，翻页不卡顿。
+    if (num < imgTotal) {
+      var pre = new Image();
+      pre.src = '/api/imgbook/' + encodeURIComponent(bookId) + '/page/' + num;
+    }
+    if (save !== false) scheduleSave(num, imgTotal);
+  }
+
+  // 左右滑动翻页（只在图片书上生效；其它格式不碰触摸事件）。
+  var imgTouchX = null;
+  viewer.addEventListener('touchstart', function (e) {
+    if (!book || (book.format || '').toLowerCase() !== 'img') return;
+    if (e.touches.length === 1) imgTouchX = e.touches[0].clientX;
+  }, { passive: true });
+  viewer.addEventListener('touchend', function (e) {
+    if (imgTouchX === null) return;
+    var dx = e.changedTouches[0].clientX - imgTouchX;
+    imgTouchX = null;
+    if (Math.abs(dx) < 50) return;
+    if (dx < 0) showImgPage(imgCurrent + 1);
+    else showImgPage(imgCurrent - 1);
+  }, { passive: true });
+
   /* ================= AZW3 ================= */
   var azw3Frame = null;
   var azw3ScrollTimer = null;
@@ -763,6 +824,7 @@
     if (fmt === 'pdf') { pdfCurrent = Math.max(1, pdfCurrent - 1); scrollToPdfPage(pdfCurrent, true); updatePdfPos(); scheduleSave(pdfCurrent, pdfTotal); }
     else if (fmt === 'epub') { epubScrollBy(-0.9); }
     else if (fmt === 'txt') { showTxtPage(txtCurrent - 1); }
+    else if (fmt === 'img') { showImgPage(imgCurrent - 1); }
     else if (fmt === 'azw3' || fmt === 'mobi') { azw3ScrollBy(-0.9); }
   });
 
@@ -772,6 +834,7 @@
     if (fmt === 'pdf') { pdfCurrent = Math.min(pdfTotal, pdfCurrent + 1); scrollToPdfPage(pdfCurrent, true); updatePdfPos(); scheduleSave(pdfCurrent, pdfTotal); }
     else if (fmt === 'epub') { epubScrollBy(0.9); }
     else if (fmt === 'txt') { showTxtPage(txtCurrent + 1); }
+    else if (fmt === 'img') { showImgPage(imgCurrent + 1); }
     else if (fmt === 'azw3' || fmt === 'mobi') { azw3ScrollBy(0.9); }
   });
 
@@ -824,5 +887,9 @@
 
   document.getElementById('txt-slider').addEventListener('input', function (e) {
     showTxtPage(parseInt(e.target.value, 10) - 1);
+  });
+
+  document.getElementById('img-slider').addEventListener('input', function (e) {
+    showImgPage(parseInt(e.target.value, 10));
   });
 })();

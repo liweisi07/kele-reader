@@ -23,6 +23,16 @@ const PORT = 18098;
 const BASE = `http://127.0.0.1:${PORT}`;
 const DATA_DIR = '/tmp/kele-jsdom-data';
 
+// Path validation (1.0.7) only accepts /vol<N> folders: stage the
+// fixtures under a fake volume (same approach as test_server.py).
+const FAKE_VOL = '/vol1/kele-jsdom-fixtures';
+let BOOK_FOLDER = FIXTURES;
+try {
+  fs.rmSync(FAKE_VOL, { recursive: true, force: true });
+  fs.cpSync(FIXTURES, FAKE_VOL, { recursive: true });
+  BOOK_FOLDER = FAKE_VOL;
+} catch (e) { /* fall back to FIXTURES; validation will fail loudly */ }
+
 // 登录态：main() 先调 /api/login 拿到会话 token，页面加载（cookieJar）
 // 与页内 fetch 桥（Cookie 头）都带上它；未登录时页面会跳到登录页。
 let SESSION_TOKEN = null;
@@ -99,7 +109,7 @@ function startServer() {
   fs.rmSync(DATA_DIR, { recursive: true, force: true });
   fs.mkdirSync(DATA_DIR, { recursive: true });
   fs.writeFileSync(path.join(DATA_DIR, 'config.json'),
-    JSON.stringify({ book_folder: FIXTURES }));
+    JSON.stringify({ book_folder: BOOK_FOLDER }));
   const env = { ...process.env, KELE_DATA_DIR: DATA_DIR, KELE_PORT: String(PORT) };
   // Server stderr goes to a file: a crash must leave evidence (spawn()
   // defaults to piped stdio that nobody reads, so tracebacks vanish).
@@ -330,6 +340,7 @@ async function main() {
     const azw3 = books.find((b) => b.format === 'azw3');
     const mobi = books.find((b) => b.format === 'mobi');
     const txtCh = books.find((b) => b.title === '测试小说-章节');
+    const img = books.find((b) => b.format === 'img');
 
     // ---- shelf -------------------------------------------------------
     // Seed progress for two books (different times) so the shelf shows
@@ -351,20 +362,26 @@ async function main() {
     }
     {
       const { dom, errors } = await loadPage(BASE + '/');
-      const ok = await waitFor(() => dom.window.document.querySelectorAll('.book').length >= 6, 20000, 'shelf grid');
+      const ok = await waitFor(() => dom.window.document.querySelectorAll('.book').length >= 9, 20000, 'shelf grid');
       const doc = dom.window.document;
-      check('shelf: 8 books rendered', ok, `(found ${doc.querySelectorAll('.book').length})`);
+      check('shelf: 9 books rendered', ok, `(found ${doc.querySelectorAll('.book').length})`);
       check('shelf: big PDF title present', doc.body.textContent.includes('测试漫画-大文件'));
       check('shelf: EPUB title present', doc.body.textContent.includes('测试小说：满月之下'));
+      check('shelf: img book title present', doc.body.textContent.includes('图片漫画'));
+      // 图片书卡片：徽标“图片”+“共 3 页”
+      const imgCard = [...doc.querySelectorAll('.book')].find((el) => el.querySelector('.meta .t').textContent.includes('图片漫画'));
+      check('shelf: img card shows 图片 badge + 共 3 页',
+        !!imgCard && imgCard.textContent.includes('图片') && imgCard.textContent.includes('共 3 页'),
+        imgCard ? `(${imgCard.textContent.slice(0, 80)})` : '(no card)');
       // folder grouping: 2 collapsible groups, 漫画 (2) and 小说 (4)
       const groupsOk = await waitFor(() => doc.querySelectorAll('details.folder-group').length === 2, 20000, 'shelf groups');
       check('shelf: 2 folder groups', groupsOk);
       const groupSummaries = [...doc.querySelectorAll('details.folder-group summary')].map((s) => s.textContent);
-      check('shelf: group 漫画 has 2 books', groupSummaries.some((t) => t.includes('漫画') && t.includes('2')));
+      check('shelf: group 漫画 has 3 books', groupSummaries.some((t) => t.includes('漫画') && t.includes('3')));
       check('shelf: group 小说 has 6 books', groupSummaries.some((t) => t.includes('小说') && t.includes('6')));
       const mangaGroup = [...doc.querySelectorAll('details.folder-group')].find((g) => g.querySelector('summary').textContent.includes('漫画'));
       const novelGroup = [...doc.querySelectorAll('details.folder-group')].find((g) => g.querySelector('summary').textContent.includes('小说'));
-      check('shelf: 漫画 group has the 2 PDFs', mangaGroup && mangaGroup.querySelectorAll('.book').length === 2);
+      check('shelf: 漫画 group has 3 books (2 PDFs + img)', mangaGroup && mangaGroup.querySelectorAll('.book').length === 3);
       check('shelf: 小说 group has the 6 books', novelGroup && novelGroup.querySelectorAll('.book').length === 6);
       check('shelf: no page JS errors', errors.length === 0, errors.slice(0, 2).join(' | '));
       // progress bars: wait for the progress render (after /api/progress)
@@ -592,6 +609,40 @@ async function main() {
       dom.window.close();
     }
 
+    // ---- 图片文件夹阅读器 ----------------------------------------------
+    // 先给图片漫画存第 2 页进度，再打开：应回到第 2 页；点下一页到
+    // 第 3 页，点上一页回第 2 页；滑块最大值为 3。
+    {
+      const seeded = await fetch(`${BASE}/api/progress`, {
+        method: 'POST', headers: authedHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ book: img.id, loc: 2, total: 3 }),
+      }).then((r) => r.json()).catch(() => ({}));
+      check('IMG: seed img progress (page 2)', seeded.ok === true, JSON.stringify(seeded).slice(0, 80));
+      const { dom, errors } = await loadPage(`${BASE}/read?book=${img.id}`);
+      const doc = dom.window.document;
+      const loaded = await waitFor(() => doc.body.getAttribute('data-test-img') === '3', 30000, 'img load');
+      check('IMG: img reader loaded 3 pages', loaded, `(marker: ${doc.body.getAttribute('data-test-img')})`);
+      const restored = await waitFor(() => doc.getElementById('pos-label').textContent.includes('第 2 / 3 页'), 5000, 'img restore page 2');
+      check('IMG: restores saved progress (第 2 / 3 页)', restored, `(${doc.getElementById('pos-label').textContent})`);
+      check('IMG: badge shows 图片', doc.getElementById('book-badge').textContent === '图片',
+        `(${doc.getElementById('book-badge').textContent})`);
+      check('IMG: slider max is 3', doc.getElementById('img-slider').max === '3',
+        `(max ${doc.getElementById('img-slider').max})`);
+      const imgEl = doc.getElementById('img-page');
+      check('IMG: first shown page is page/1', imgEl && imgEl.getAttribute('src').includes(`/api/imgbook/${img.id}/page/1`),
+        imgEl ? `(${imgEl.getAttribute('src')})` : '(no img)');
+      doc.getElementById('next-btn').click();
+      const nextOk = await waitFor(() => doc.getElementById('pos-label').textContent.includes('第 3 / 3 页'), 5000, 'img next page');
+      check('IMG: next button goes to page 3', nextOk, `(${doc.getElementById('pos-label').textContent})`);
+      check('IMG: page 3 src is page/2', imgEl.getAttribute('src').includes(`/api/imgbook/${img.id}/page/2`),
+        `(${imgEl.getAttribute('src')})`);
+      doc.getElementById('prev-btn').click();
+      const prevOk = await waitFor(() => doc.getElementById('pos-label').textContent.includes('第 2 / 3 页'), 5000, 'img prev page');
+      check('IMG: prev button back to page 2', prevOk, `(${doc.getElementById('pos-label').textContent})`);
+      check('IMG: no page JS errors', errors.length === 0, errors.slice(0, 2).join(' | '));
+      dom.window.close();
+    }
+
     // ---- AZW3 reader ----------------------------------------------------
     {
       const { dom, errors } = await loadPage(`${BASE}/read?book=${azw3.id}`);
@@ -626,30 +677,43 @@ async function main() {
       label: doc.getElementById('chapter-label').textContent,
       marker: doc.body.getAttribute('data-test-chapter') || '',
     });
-    // 漫画/：大文件（第 1/2 章）→ 上一章置灰，下一章指向小 PDF
+    // 漫画/：大文件（第 1/3 章）→ 上一章置灰，下一章指向小 PDF
+    // （书名序：测试漫画-大文件、测试漫画-小、图片漫画）
     {
       const { dom, errors } = await loadPage(`${BASE}/read?book=${bigPdf.id}`);
       const doc = dom.window.document;
-      const ready = await waitFor(() => doc.body.getAttribute('data-test-chapter') === '1/2', 30000, 'chapter nav (big pdf)');
+      const ready = await waitFor(() => doc.body.getAttribute('data-test-chapter') === '1/3', 30000, 'chapter nav (big pdf)');
       check('chapter: buttons present on PDF reader',
         !!doc.getElementById('prev-chapter-btn') && !!doc.getElementById('next-chapter-btn') && !!doc.getElementById('chapter-label'));
       const s = chapterState(doc);
-      check('chapter: first book in 漫画/ (1/2)', ready && s.marker === '1/2' && s.label.includes('第 1 / 2 章'), `(${s.label}|${s.marker})`);
+      check('chapter: first book in 漫画/ (1/3)', ready && s.marker === '1/3' && s.label.includes('第 1 / 3 章'), `(${s.label}|${s.marker})`);
       check('chapter: first book prev disabled', s.prevDisabled);
       check('chapter: first book next -> small PDF', !s.nextDisabled && s.nextTarget === smallPdf.id, `(target ${s.nextTarget.slice(0, 8)})`);
       check('chapter: no page JS errors (big pdf)', errors.length === 0, errors.slice(0, 2).join(' | '));
       dom.window.close();
     }
-    // 漫画/：小 PDF（第 2/2 章）→ 上一章指向大文件，下一章置灰
+    // 漫画/：小 PDF（第 2/3 章）→ 上一章指向大文件，下一章指向图片漫画
     {
       const { dom, errors } = await loadPage(`${BASE}/read?book=${smallPdf.id}`);
       const doc = dom.window.document;
-      const ready = await waitFor(() => doc.body.getAttribute('data-test-chapter') === '2/2', 30000, 'chapter nav (small pdf)');
+      const ready = await waitFor(() => doc.body.getAttribute('data-test-chapter') === '2/3', 30000, 'chapter nav (small pdf)');
       const s = chapterState(doc);
-      check('chapter: last book in 漫画/ (2/2)', ready && s.marker === '2/2' && s.label.includes('第 2 / 2 章'), `(${s.label}|${s.marker})`);
-      check('chapter: last book prev -> big PDF', !s.prevDisabled && s.prevTarget === bigPdf.id, `(target ${s.prevTarget.slice(0, 8)})`);
-      check('chapter: last book next disabled', s.nextDisabled);
+      check('chapter: second book in 漫画/ (2/3)', ready && s.marker === '2/3' && s.label.includes('第 2 / 3 章'), `(${s.label}|${s.marker})`);
+      check('chapter: second book prev -> big PDF', !s.prevDisabled && s.prevTarget === bigPdf.id, `(target ${s.prevTarget.slice(0, 8)})`);
+      check('chapter: second book next -> img book', !s.nextDisabled && s.nextTarget === img.id, `(target ${s.nextTarget.slice(0, 8)})`);
       check('chapter: no page JS errors (small pdf)', errors.length === 0, errors.slice(0, 2).join(' | '));
+      dom.window.close();
+    }
+    // 漫画/：图片漫画（第 3/3 章）→ 上一章指向小 PDF，下一章置灰
+    {
+      const { dom, errors } = await loadPage(`${BASE}/read?book=${img.id}`);
+      const doc = dom.window.document;
+      const ready = await waitFor(() => doc.body.getAttribute('data-test-chapter') === '3/3', 30000, 'chapter nav (img)');
+      const s = chapterState(doc);
+      check('chapter: img book is 3/3 in 漫画/', ready && s.marker === '3/3' && s.label.includes('第 3 / 3 章'), `(${s.label}|${s.marker})`);
+      check('chapter: img book prev -> small PDF', !s.prevDisabled && s.prevTarget === smallPdf.id, `(target ${s.prevTarget.slice(0, 8)})`);
+      check('chapter: img book next disabled', s.nextDisabled);
+      check('chapter: no page JS errors (img)', errors.length === 0, errors.slice(0, 2).join(' | '));
       dom.window.close();
     }
     // 小说/：EPUB 是第 4/6 章（书名序：测试文章、测试文章-GBK、
@@ -790,6 +854,10 @@ async function main() {
     }
   } finally {
     proc.kill();
+    try { fs.rmSync(FAKE_VOL, { recursive: true, force: true }); } catch (e) { /* ignore */ }
+    if (fs.existsSync('/vol1') && fs.readdirSync('/vol1').length === 0) {
+      try { fs.rmdirSync('/vol1'); } catch (e) { /* ignore */ }
+    }
   }
   const failed = results.filter((r) => !r[1]);
   console.log(`RESULT: ${results.length - failed.length}/${results.length} passed`);

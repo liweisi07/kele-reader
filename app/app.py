@@ -54,7 +54,7 @@ STATIC_DIR = os.path.join(APP_DIR, "static")
 sys.path.insert(0, VENDOR_DIR)
 sys.path.insert(0, APP_DIR)
 
-VERSION = "1.0.7"
+VERSION = "1.0.8"
 APPNAME = "kele-reader"
 DEFAULT_PORT = 18090
 SESSION_COOKIE = "kele_session"
@@ -63,6 +63,9 @@ DEFAULT_USERNAME = "admin"
 DEFAULT_PASSWORD = "admin"
 BOOK_EXTS = {".pdf": "pdf", ".epub": "epub", ".txt": "txt",
               ".azw3": "azw3", ".mobi": "mobi", ".azw": "mobi"}
+# 图片文件夹当一本漫画：一整个文件夹的散图（JPG/PNG/GIF/WebP），
+# 文件夹名就是书名，第一张图是封面，按文件名自然排序翻页。
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp"}
 CONTENT_TYPES = {
     "pdf": "application/pdf",
     "epub": "application/epub+zip",
@@ -148,9 +151,14 @@ def load_config():
         # First run: seed the book folder from the install wizard.
         folder = (os.environ.get("wizard_book_folder") or "").strip()
         if folder:
-            with _config_lock:
-                _config["book_folder"] = folder
-            save_config()
+            canonical, verr = validate_book_folder(folder)
+            if verr:
+                print("wizard book folder ignored (%s): %s"
+                      % (folder, verr))
+            else:
+                with _config_lock:
+                    _config["book_folder"] = canonical
+                save_config()
     # 首启或从旧版（无 auth 段）升级：建默认 admin/admin 并存盘。
     _ensure_auth()
 
@@ -351,6 +359,13 @@ def _fmt_size(size):
     return "%d B" % size
 
 
+def _natural_key(name):
+    """Natural sort key: 001/002/010 按数字排，不按字典排
+    （字典排会把 010 排到 002 前面）。"""
+    parts = re.split(r"(\d+)", name)
+    return [int(p) if p.isdigit() else p.lower() for p in parts]
+
+
 def _epub_meta(path):
     """(title, author) from an EPUB's OPF; ('', '') on any failure."""
     try:
@@ -397,6 +412,44 @@ _scan_cache = {"folder": None, "at": 0.0, "books": [], "error": ""}
 _epub_meta_cache = {}
 _no_cover = set()
 
+_VOL_RE = re.compile(r"^/vol[0-9]+$")
+
+
+def validate_book_folder(folder):
+    """Validate a library folder path (飞牛上架审核：路径校验）.
+
+    Returns (canonical, error): canonical is the realpath to store
+    ("" when unset), error is "" on success.
+
+    Rules (developer.fnnas.com/docs/faq「有文件读写接口时要注意什么？」）:
+    - 空表示未设置，允许；
+    - 须是绝对路径，不含空字符；
+    - 规范化后的真实路径（realpath 解析 .. 与符号链接）须位于
+      实际存在的 /vol<N> 存储卷下，按完整目录边界判断
+      （/volume-fake、/vol1/share-other、/vol1/share/../../etc
+      均不通过；符号链接指到卷外也不通过）；
+    - 须是已存在的文件夹。
+    """
+    folder = (folder or "").strip()
+    if not folder:
+        return "", ""
+    if "\x00" in folder:
+        return None, "路径不能包含空字符"
+    if not folder.startswith("/"):
+        return None, "请填写绝对路径，如 /vol1/1000/漫画"
+    real = os.path.realpath(folder)
+    parts = real.split("/")
+    if len(parts) < 2 or not _VOL_RE.match("/" + parts[1]):
+        return None, "书库文件夹须在 NAS 存储卷下，如 /vol1/1000/漫画"
+    vol_root = "/" + parts[1]
+    if not os.path.isdir(vol_root):
+        return None, "存储卷不存在：%s" % vol_root
+    if real != vol_root and not real.startswith(vol_root + "/"):
+        return None, "书库文件夹须在 NAS 存储卷下，如 /vol1/1000/漫画"
+    if not os.path.isdir(real):
+        return None, "文件夹不存在：%s" % folder
+    return real, ""
+
 
 def scan_books(force=False):
     """Scan the book folder. Returns (books, error). Cached SCAN_TTL."""
@@ -411,9 +464,13 @@ def scan_books(force=False):
     error = ""
     if not folder:
         error = "未设置书库文件夹"
-    elif not os.path.isdir(folder):
-        error = "书库文件夹不存在：%s" % folder
     else:
+        canonical, verr = validate_book_folder(folder)
+        if verr:
+            error = verr
+        else:
+            folder = canonical
+    if not error:
         try:
             os.listdir(folder)
         except OSError as exc:
@@ -460,6 +517,52 @@ def scan_books(force=False):
                         time.localtime(st.st_mtime)),
                     "_path": full,
                 })
+            # 图片文件夹当一本漫画：文件夹里直接放的图片（不含子文件夹
+            # 里的）按文件名自然排序成页；文件夹名就是书名。没有图片
+            # 的文件夹不是书；符号链接指到书库外的图片不收（和 1.0.7
+            # 的路径校验同一口径：只认卷内真实目标）。
+            images = sorted(
+                (n for n in files
+                 if not n.startswith(".")
+                 and os.path.splitext(n)[1].lower() in IMAGE_EXTS),
+                key=_natural_key)
+            pages = []
+            total_size = 0
+            latest_mtime = 0
+            for name in images:
+                full = os.path.join(root, name)
+                real = os.path.realpath(full)
+                if real != folder and not real.startswith(folder + os.sep):
+                    continue
+                try:
+                    st = os.stat(full)
+                except OSError:
+                    continue
+                pages.append(name)
+                total_size += st.st_size
+                latest_mtime = max(latest_mtime, st.st_mtime)
+            if pages:
+                rel_dir = os.path.relpath(root, folder)
+                books.append({
+                    "id": book_id_for(rel_dir),
+                    "title": (os.path.basename(root.rstrip(os.sep))
+                              or os.path.basename(folder)),
+                    "author": "",
+                    "format": "img",
+                    "pages": len(pages),
+                    "size": total_size,
+                    "size_text": _fmt_size(total_size),
+                    "rel_path": ("" if rel_dir == "."
+                                 else rel_dir.replace(os.sep, "/")),
+                    "folder": ("" if rel_dir == "." else
+                               os.path.dirname(rel_dir)
+                               .replace(os.sep, "/")),
+                    "mtime": time.strftime(
+                        "%Y-%m-%d %H:%M:%S",
+                        time.localtime(latest_mtime)),
+                    "_path": root,
+                    "_pages": pages,
+                })
         books.sort(key=lambda b: (b["folder"].lower(),
                                   b["title"].lower()))
     with _scan_lock:
@@ -486,9 +589,36 @@ def public_book(book):
     after the scan still shows up right away despite the scan cache.
     """
     out = {k: v for k, v in book.items() if not k.startswith("_")}
+    # 图片书的封面就是第一页，不用等上传；其它格式只在已有封面文件
+    # 时才给链接（EPUB 封面是首次请求 /api/cover/<id> 时才解出来的）。
     out["cover_url"] = ("/api/cover/%s" % book["id"]
-                        if _cover_exists(book["id"]) else None)
+                        if (_cover_exists(book["id"])
+                            or book["format"] == "img") else None)
     return out
+
+
+def imgbook_pages(book):
+    """Page filenames for an img book, in scan (natural) order."""
+    return list(book.get("_pages") or [])
+
+
+def imgbook_page_path(book, idx):
+    """Real path of page idx (0-based) of an img book, or None.
+
+    Out of range, or a page whose real target escaped the book folder
+    (e.g. a symlink swapped in after the scan), is refused.
+    """
+    pages = book.get("_pages") or []
+    if not isinstance(idx, int) or isinstance(idx, bool):
+        return None
+    if idx < 0 or idx >= len(pages):
+        return None
+    full = os.path.join(book["_path"], pages[idx])
+    real = os.path.realpath(full)
+    base = os.path.realpath(book["_path"])
+    if real != base and not real.startswith(base + os.sep):
+        return None
+    return full
 
 
 def folder_status():
@@ -497,10 +627,11 @@ def folder_status():
     folder = (cfg.get("book_folder") or "").strip()
     if not folder:
         return False, "未设置书库文件夹"
-    if not os.path.isdir(folder):
-        return False, "书库文件夹不存在：%s" % folder
+    canonical, verr = validate_book_folder(folder)
+    if verr:
+        return False, verr
     try:
-        os.listdir(folder)
+        os.listdir(canonical)
     except OSError as exc:
         return False, ("书库文件夹打不开（%s）。请在飞牛文件管理里给 "
                        "kele-reader 账号该文件夹的读取权限。" % exc)
@@ -586,6 +717,12 @@ def cover_path_for(book):
         path = os.path.join(COVERS_DIR, book["id"] + ext)
         if os.path.isfile(path):
             return path
+    if book["format"] == "img":
+        # 图片书的封面就是第一页。
+        pages = book.get("_pages") or []
+        if pages:
+            return os.path.join(book["_path"], pages[0])
+        return None
     if book["format"] == "epub":
         return extract_epub_cover(book)
     return None
@@ -1346,6 +1483,8 @@ class Handler(BaseHTTPRequestHandler):
         elif path.startswith("/api/cover/"):
             book_id = path[len("/api/cover/"):]
             self._serve_cover(book_id)
+        elif path.startswith("/api/imgbook/"):
+            self._serve_imgbook(path)
         elif path.startswith("/api/azw3/"):
             self._serve_azw3(path)
         elif path.startswith("/api/epub/"):
@@ -1392,18 +1531,12 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/settings":
             data = self._read_json()
             folder = (data.get("book_folder") or "").strip()
-            if folder and not folder.startswith("/"):
-                send_json(self, {"ok": False,
-                                 "error": "请填写绝对路径，如 /vol1/1000/漫画"},
-                          status=400)
-                return
-            if folder and not os.path.isdir(folder):
-                send_json(self, {"ok": False,
-                                 "error": "文件夹不存在：%s" % folder},
-                          status=400)
+            canonical, verr = validate_book_folder(folder)
+            if verr:
+                send_json(self, {"ok": False, "error": verr}, status=400)
                 return
             with _config_lock:
-                _config["book_folder"] = folder
+                _config["book_folder"] = canonical
             save_config()
             books, error = scan_books(force=True)
             readable, status_error = folder_status()
@@ -1442,8 +1575,35 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404, "No cover")
             return
         ext = os.path.splitext(path)[1].lower()
-        ctype = ("image/jpeg" if ext == ".jpg" else "image/png")
-        send_file_range(self, path, ctype)
+        send_file_range(self, path,
+                        RES_TYPES.get(ext, "application/octet-stream"))
+
+    def _serve_imgbook(self, path):
+        # /api/imgbook/<id>/pages     -> {"pages": [...], "total": n}
+        # /api/imgbook/<id>/page/<n>  -> 第 n 页图片（n 从 0 起）
+        rest = path[len("/api/imgbook/"):]
+        parts = [p for p in rest.split("/") if p != ""]
+        if len(parts) < 2 or not _BOOK_RE.match(parts[0]):
+            self.send_error(404, "Not found")
+            return
+        book = find_book(parts[0])
+        if not book or book["format"] != "img":
+            self.send_error(404, "Not found")
+            return
+        if parts[1] == "pages" and len(parts) == 2:
+            pages = imgbook_pages(book)
+            send_json(self, {"pages": pages, "total": len(pages)})
+            return
+        if parts[1] == "page" and len(parts) == 3 \
+                and parts[2].isdigit():
+            full = imgbook_page_path(book, int(parts[2]))
+            if full and os.path.isfile(full):
+                ext = os.path.splitext(full)[1].lower()
+                send_file_range(
+                    self, full,
+                    RES_TYPES.get(ext, "application/octet-stream"))
+                return
+        self.send_error(404, "Not found")
 
     def _upload_cover(self, book_id):
         if not _BOOK_RE.match(book_id or ""):

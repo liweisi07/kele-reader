@@ -23,6 +23,32 @@ PORT = 18099
 BASE = "http://127.0.0.1:%d" % PORT
 DATA_DIR = "/tmp/kele-e2e-data"
 
+# Path validation (1.0.7) only accepts /vol<N> folders, so stage the
+# fixtures under a fake volume (same approach as test_server.py).
+_FAKE_VOL = "/vol1/kele-e2e-fixtures"
+_vol1_existed = os.path.isdir("/vol1")
+try:
+    if os.path.isdir(FIXTURES):
+        shutil.copytree(FIXTURES, _FAKE_VOL, dirs_exist_ok=True)
+    else:
+        os.makedirs(_FAKE_VOL, exist_ok=True)
+except OSError:
+    _FAKE_VOL = None
+BOOK_FOLDER = _FAKE_VOL if _FAKE_VOL else FIXTURES
+LARGE_BOOKS_FAKE = "/vol1/kele-e2e-large-books"
+
+
+def _cleanup_fake_vol():
+    if _FAKE_VOL:
+        shutil.rmtree(_FAKE_VOL, ignore_errors=True)
+        if (not _vol1_existed and os.path.isdir("/vol1")
+                and not os.listdir("/vol1")):
+            try:
+                os.rmdir("/vol1")
+            except OSError:
+                pass
+    shutil.rmtree(LARGE_BOOKS_FAKE, ignore_errors=True)
+
 CHECKS = []
 
 COOKIE = None  # "kele_session=<token>"，当前阶段登录后的会话
@@ -100,7 +126,7 @@ def start_server(wipe=True):
     if wipe or not os.path.isfile(os.path.join(DATA_DIR, "config.json")):
         with open(os.path.join(DATA_DIR, "config.json"), "w",
                   encoding="utf-8") as fh:
-            json.dump({"book_folder": FIXTURES}, fh)
+            json.dump({"book_folder": BOOK_FOLDER}, fh)
     env = dict(os.environ)
     env["KELE_DATA_DIR"] = DATA_DIR
     env["KELE_PORT"] = str(PORT)
@@ -137,7 +163,10 @@ def main():
         run_checks(proc)
     finally:
         stop_server(proc)
-    run_large_epub_phase()
+    try:
+        run_large_epub_phase()
+    finally:
+        _cleanup_fake_vol()
     failed = [c for c in CHECKS if not c[1]]
     print("RESULT: %d/%d passed" % (len(CHECKS) - len(failed),
                                     len(CHECKS)))
@@ -235,9 +264,10 @@ def run_checks(proc):
     by_fmt = {}
     for book in books:
         by_fmt.setdefault(book["format"], []).append(book)
-    check("GET /api/books 8 books, 5 formats",
-          status == 200 and len(books) == 8
-          and sorted(by_fmt) == ["azw3", "epub", "mobi", "pdf", "txt"],
+    check("GET /api/books 9 books, 6 formats",
+          status == 200 and len(books) == 9
+          and sorted(by_fmt) == ["azw3", "epub", "img", "mobi", "pdf",
+                                 "txt"],
           "(%d books: %s)" % (len(books), sorted(by_fmt)))
     big_pdf = [b for b in by_fmt.get("pdf", [])
                if b["title"] == "测试漫画-大文件"][0]
@@ -247,6 +277,35 @@ def run_checks(proc):
     txt = by_fmt["txt"][0]
     azw3 = by_fmt["azw3"][0]
     mobi = by_fmt["mobi"][0]
+    img = by_fmt["img"][0]
+    check("image folder listed as img book",
+          img["title"] == "图片漫画" and img["pages"] == 3
+          and img.get("cover_url") == "/api/cover/" + img["id"],
+          "(%s)" % img)
+
+    # -- image book endpoints ------------------------------------------
+    status, _h, data = http_json("/api/imgbook/" + img["id"] + "/pages")
+    check("imgbook pages in natural order",
+          status == 200 and data.get("total") == 3
+          and data.get("pages") == ["001.jpg", "002.png", "010.jpg"],
+          "(%d %s)" % (status, data))
+    status, hdrs, data = http("/api/imgbook/" + img["id"] + "/page/0")
+    check("imgbook page 0 -> 200 JPEG",
+          status == 200 and data[:3] == b"\xff\xd8\xff"
+          and hdrs.get("Content-Type") == "image/jpeg",
+          "(%d)" % status)
+    status, hdrs, data = http("/api/imgbook/" + img["id"] + "/page/1")
+    check("imgbook page 1 -> 200 PNG",
+          status == 200 and data[:8] == b"\x89PNG\r\n\x1a\n"
+          and hdrs.get("Content-Type") == "image/png",
+          "(%d)" % status)
+    status, _h, _d = http("/api/imgbook/" + img["id"] + "/page/3")
+    check("imgbook page out of range -> 404",
+          status == 404, "(%d)" % status)
+    status, _h, data = http("/api/cover/" + img["id"])
+    check("imgbook cover is first page -> 200 JPEG",
+          status == 200 and data[:3] == b"\xff\xd8\xff",
+          "(%d)" % status)
     check("MOBI listed with format mobi",
           mobi["title"] == "sample-book-mobi"
           and mobi["format"] == "mobi",
@@ -358,7 +417,7 @@ def run_checks_after_restart(proc, big_pdf, epub, txt, azw3, mobi):
     status, _h, data = http_json("/api/settings")
     check("GET /api/settings folder+readable",
           data.get("readable") is True
-          and data.get("book_folder", "").endswith("books"),
+          and data.get("book_folder") == BOOK_FOLDER,
           "(%s)" % data)
     status, _h, data = http_json(
         "/api/settings", method="POST",
@@ -367,10 +426,10 @@ def run_checks_after_restart(proc, big_pdf, epub, txt, azw3, mobi):
           status == 400, "(%d)" % status)
     status, _h, data = http_json("/api/settings")
     check("bad settings did not overwrite folder",
-          data.get("book_folder", "").endswith("books"))
+          data.get("book_folder") == BOOK_FOLDER)
     status, _h, data = http_json("/api/rescan", method="POST")
-    check("POST /api/rescan -> 8 books",
-          status == 200 and data.get("count") == 8, "(%s)" % data)
+    check("POST /api/rescan -> 9 books",
+          status == 200 and data.get("count") == 9, "(%s)" % data)
 
     # -- AZW3 (real sample) -------------------------------------------
     status, _h, data = http("/api/azw3/" + azw3["id"] + "/")
@@ -528,7 +587,6 @@ def run_auth_flow_checks(big_pdf):
 LARGE_PORT = 18097
 LARGE_BASE = "http://127.0.0.1:%d" % LARGE_PORT
 LARGE_DATA = "/tmp/kele-e2e-large-data"
-LARGE_BOOKS = "/tmp/kele-e2e-large-books"
 
 
 def make_large_epub(path, chapters=60):
@@ -628,7 +686,7 @@ def run_large_epub_phase():
     """Separate server with a single large EPUB: verify server-side
     extraction opens it fast (first extract + cached), and the browser
     only fetches a small HTML page, not the whole file."""
-    books_dir = os.path.join(LARGE_BOOKS, "大书")
+    books_dir = os.path.join(LARGE_BOOKS_FAKE, "大书")
     os.makedirs(books_dir, exist_ok=True)
     epub_path = os.path.join(books_dir, "大开本测试.epub")
     if not os.path.isfile(epub_path):
@@ -640,7 +698,7 @@ def run_large_epub_phase():
     os.makedirs(LARGE_DATA, exist_ok=True)
     with open(os.path.join(LARGE_DATA, "config.json"), "w",
               encoding="utf-8") as fh:
-        json.dump({"book_folder": LARGE_BOOKS}, fh)
+        json.dump({"book_folder": LARGE_BOOKS_FAKE}, fh)
     env = dict(os.environ)
     env["KELE_DATA_DIR"] = LARGE_DATA
     env["KELE_PORT"] = str(LARGE_PORT)
@@ -710,7 +768,7 @@ def run_large_epub_phase():
               "(%d)" % status)
     finally:
         stop_server(proc)
-        shutil.rmtree(LARGE_BOOKS, ignore_errors=True)
+        shutil.rmtree(LARGE_BOOKS_FAKE, ignore_errors=True)
         shutil.rmtree(LARGE_DATA, ignore_errors=True)
 
 
