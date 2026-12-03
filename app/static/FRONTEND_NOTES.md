@@ -24,6 +24,7 @@
 - `GET /api/cover/<id>` / `POST /api/cover/<id>`（`{"image":"data:image/jpeg;base64,..."}`）
 - `GET /api/progress` / `POST /api/progress`（`{"book","loc","total"}`，2 秒节流 + pagehide/beforeunload 保存）
 - `GET /api/settings` / `POST /api/settings`（`{"book_folder"}`）
+- `GET /api/browse?path=<dir>`（设置页文件夹选择器：path 为空列出 /vol* 存储卷，否则列出该目录下的子文件夹，自然排序；只列文件夹不列文件，指到卷外的符号链接不列；打不开（无读取权限）时回 `{"ok":false,"error":"permission"}`；`can_select` 表示当前文件夹能否存为书库文件夹）
 - `POST /api/rescan`
 - `GET /api/azw3/<id>/` 及 `/api/azw3/<id>/res/<name>`（iframe 同源加载）
 - `GET /api/imgbook/<id>/pages`（页清单 `{"pages": [...], "total": n}`）、`GET /api/imgbook/<id>/page/<n>`（第 n 页图片，n 从 0 起）、`GET /api/cover/<id>`（图片书的封面就是第一页）

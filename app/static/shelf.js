@@ -424,6 +424,71 @@
       .catch(function () { /* 封面生成失败：保留文字封面 */ });
   }
 
+  /* ---------- 文件夹选择器（点开选，不用手打路径） ---------- */
+  var pickerEl = document.getElementById('folder-picker');
+  var pickerPathEl = document.getElementById('picker-path');
+  var pickerListEl = document.getElementById('picker-list');
+  var pickerStatusEl = document.getElementById('picker-status');
+  var pickerSelectBtn = document.getElementById('picker-select-btn');
+  var pickerCurrent = '';
+  var pickerParent = '';
+
+  function browseTo(path) {
+    pickerStatusEl.textContent = '加载中…';
+    pickerListEl.innerHTML = '';
+    pickerSelectBtn.disabled = true;
+    apiFetch('/api/browse?path=' + encodeURIComponent(path || ''))
+      .then(function (r) { return r.json().catch(function () { return { ok: false, error: '服务器返回异常' }; }); })
+      .then(function (data) {
+        if (!data.ok) {
+          if (data.error === 'permission') {
+            pickerStatusEl.textContent = '打不开：没有读取权限。请先在飞牛文件管理里给 kele-reader 账号该文件夹的读取权限，再回来选。';
+          } else {
+            pickerStatusEl.textContent = data.error || '打不开该文件夹';
+          }
+          return;
+        }
+        pickerCurrent = data.path || '';
+        pickerParent = data.parent || '';
+        pickerPathEl.textContent = data.path || '存储卷';
+        pickerSelectBtn.disabled = !data.can_select;
+        pickerStatusEl.textContent = data.can_select ? '' : '当前是存储卷列表，点进一个卷再选文件夹。';
+        if (!data.entries.length) {
+          pickerStatusEl.textContent = '这里没有子文件夹。';
+          return;
+        }
+        data.entries.forEach(function (entry) {
+          var b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'picker-item';
+          b.textContent = '📁 ' + entry.name;
+          b.addEventListener('click', function () { browseTo(entry.path); });
+          pickerListEl.appendChild(b);
+        });
+      })
+      .catch(function (e) {
+        if (e && e.unauthorized) return;
+        pickerStatusEl.textContent = '加载失败，请检查网络';
+      });
+  }
+
+  document.getElementById('browse-folder-btn').addEventListener('click', function () {
+    pickerEl.classList.remove('hidden');
+    browseTo(folderInput.value.trim());
+  });
+  document.getElementById('picker-up-btn').addEventListener('click', function () {
+    browseTo(pickerParent);
+  });
+  document.getElementById('picker-close-btn').addEventListener('click', function () {
+    pickerEl.classList.add('hidden');
+  });
+  pickerSelectBtn.addEventListener('click', function () {
+    if (!pickerCurrent) return;
+    folderInput.value = pickerCurrent;
+    pickerEl.classList.add('hidden');
+    setupStatus.textContent = '已选 ' + pickerCurrent + '，点保存生效。';
+  });
+
   /* ---------- 设置 / 重新扫描 ---------- */
   document.getElementById('save-folder-btn').addEventListener('click', function () {
     var folder = folderInput.value.trim();

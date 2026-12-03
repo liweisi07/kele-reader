@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FIXTURES = os.path.join(ROOT, "tests", "fixtures", "books")
@@ -284,6 +285,60 @@ class TestImgBook(unittest.TestCase):
         finally:
             if os.path.islink(link):
                 os.unlink(link)
+
+
+class TestBrowse(unittest.TestCase):
+    """Folder picker (1.0.9): browse_dirs lists subfolders only."""
+
+    def test_root_lists_volumes(self):
+        res = appmod.browse_dirs("")
+        self.assertTrue(res["ok"], res)
+        self.assertIn("/vol1", [e["path"] for e in res["entries"]])
+        self.assertFalse(res["can_select"])
+
+    def test_lists_subdirs_only(self):
+        res = appmod.browse_dirs(BOOK_FOLDER)
+        self.assertTrue(res["ok"], res)
+        names = [e["name"] for e in res["entries"]]
+        self.assertIn("漫画", names)
+        self.assertIn("小说", names)
+        self.assertTrue(res["can_select"])
+        manga = appmod.browse_dirs(os.path.join(BOOK_FOLDER, "漫画"))
+        self.assertTrue(manga["ok"], manga)
+        self.assertNotIn("测试漫画-大文件.pdf",
+                         [e["name"] for e in manga["entries"]])
+
+    def test_nested_and_parent(self):
+        manga = os.path.join(BOOK_FOLDER, "漫画")
+        res = appmod.browse_dirs(manga)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["parent"], BOOK_FOLDER)
+        names = [e["name"] for e in res["entries"]]
+        self.assertIn("图片漫画", names)
+        self.assertIn("空文件夹", names)
+
+    def test_rejects_outside_volumes(self):
+        for bad in ("/etc", "vol1/x", "/vol1/../etc", "/volume-fake/x"):
+            res = appmod.browse_dirs(bad)
+            self.assertFalse(res["ok"], bad)
+
+    def test_symlink_escape_skipped(self):
+        link = os.path.join(BOOK_FOLDER, "外链")
+        try:
+            os.symlink("/etc", link)
+            res = appmod.browse_dirs(BOOK_FOLDER)
+            self.assertTrue(res["ok"], res)
+            self.assertNotIn("外链", [e["name"] for e in res["entries"]])
+        finally:
+            if os.path.islink(link):
+                os.unlink(link)
+
+    def test_permission_error(self):
+        with mock.patch.object(appmod.os, "scandir",
+                               side_effect=PermissionError(13, "denied")):
+            res = appmod.browse_dirs(BOOK_FOLDER)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["error"], "permission")
 
 
 class TestRange(unittest.TestCase):

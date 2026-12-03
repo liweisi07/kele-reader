@@ -306,6 +306,23 @@ def run_checks(proc):
     check("imgbook cover is first page -> 200 JPEG",
           status == 200 and data[:3] == b"\xff\xd8\xff",
           "(%d)" % status)
+
+    # -- folder picker ---------------------------------------------------
+    status, _h, data = http_json("/api/browse")
+    check("browse volumes lists /vol1",
+          status == 200 and data.get("ok") is True
+          and "/vol1" in [e["path"] for e in data.get("entries", [])],
+          "(%d %s)" % (status, data))
+    status, _h, data = http_json("/api/browse?path=" + BOOK_FOLDER)
+    check("browse book folder lists 漫画/小说, selectable",
+          status == 200 and data.get("ok") is True
+          and "漫画" in [e["name"] for e in data.get("entries", [])]
+          and "小说" in [e["name"] for e in data.get("entries", [])]
+          and data.get("can_select") is True,
+          "(%d %s)" % (status, data))
+    status, _h, data = http_json("/api/browse?path=/etc")
+    check("browse /etc rejected",
+          status == 200 and data.get("ok") is False, "(%d %s)" % (status, data))
     check("MOBI listed with format mobi",
           mobi["title"] == "sample-book-mobi"
           and mobi["format"] == "mobi",

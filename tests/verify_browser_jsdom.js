@@ -461,6 +461,28 @@ async function main() {
       check('settings: back-home hides both cards',
         doc.getElementById('setup-card').classList.contains('hidden') &&
         doc.getElementById('account-card').classList.contains('hidden'));
+      // ---- 1.0.9: folder picker (tap to browse, no typing) -----------
+      doc.getElementById('settings-link').click();
+      doc.getElementById('browse-folder-btn').click();
+      check('picker: panel opens on 浏览…',
+        !doc.getElementById('folder-picker').classList.contains('hidden'));
+      const pickerListed = await waitFor(() => {
+        const items = [...doc.querySelectorAll('#picker-list .picker-item')].map((el) => el.textContent);
+        return items.some((t) => t.includes('漫画')) && items.some((t) => t.includes('小说'));
+      }, 10000, 'picker list');
+      check('picker: lists 漫画/小说 from current folder', pickerListed,
+        `(${[...doc.querySelectorAll('#picker-list .picker-item')].map((el) => el.textContent).join('|')})`);
+      const mangaBtn = [...doc.querySelectorAll('#picker-list .picker-item')].find((el) => el.textContent.includes('漫画'));
+      mangaBtn.click();
+      const pickerNav = await waitFor(() => doc.getElementById('picker-path').textContent.includes('/漫画'), 10000, 'picker nav');
+      check('picker: tap 漫画 enters it', pickerNav, `(${doc.getElementById('picker-path').textContent})`);
+      doc.getElementById('picker-select-btn').click();
+      check('picker: 选择当前文件夹 fills input',
+        doc.getElementById('folder-input').value.endsWith('/漫画'),
+        `(${doc.getElementById('folder-input').value})`);
+      check('picker: panel closes after select',
+        doc.getElementById('folder-picker').classList.contains('hidden'));
+      check('shelf: no page JS errors (after picker)', errors.length === 0, errors.slice(0, 2).join(' | '));
       dom.window.close();
     }
 

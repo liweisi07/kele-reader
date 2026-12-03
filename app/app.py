@@ -54,7 +54,7 @@ STATIC_DIR = os.path.join(APP_DIR, "static")
 sys.path.insert(0, VENDOR_DIR)
 sys.path.insert(0, APP_DIR)
 
-VERSION = "1.0.8"
+VERSION = "1.0.9"
 APPNAME = "kele-reader"
 DEFAULT_PORT = 18090
 SESSION_COOKIE = "kele_session"
@@ -449,6 +449,76 @@ def validate_book_folder(folder):
     if not os.path.isdir(real):
         return None, "文件夹不存在：%s" % folder
     return real, ""
+
+
+def _vol_root_of(real):
+    """Return the /vol<N> root of a realpath, or None if not on a volume."""
+    parts = real.split("/")
+    if len(parts) < 2 or not _VOL_RE.match("/" + parts[1]):
+        return None
+    return "/" + parts[1]
+
+
+def browse_dirs(path):
+    """List subfolders for the settings folder picker (1.0.9).
+
+    Returns {"ok": True, "path": canonical, "parent": parent or "",
+             "entries": [{"name": str, "path": str}], "can_select": bool}
+    or {"ok": False, "error": str}. Error "permission" means the app
+    account cannot read that folder (the user must grant it read
+    access in 飞牛文件管理 first).
+
+    Rules: path "" lists the existing /vol<N> volumes; otherwise the
+    realpath must be a directory under a /vol<N> volume (same
+    boundary rule as validate_book_folder). Only subdirectories are
+    listed, natural sort; symlinks pointing outside the volumes are
+    skipped. can_select says whether the current folder passes
+    validate_book_folder (i.e. can be saved as the library folder).
+    """
+    path = (path or "").strip()
+    if not path:
+        vols = sorted(
+            ("/" + name for name in os.listdir("/")
+             if _VOL_RE.match("/" + name)
+             and os.path.isdir("/" + name)),
+            key=_natural_key)
+        return {"ok": True, "path": "", "parent": "",
+                "entries": [{"name": os.path.basename(v), "path": v}
+                            for v in vols],
+                "can_select": False}
+    if "\x00" in path:
+        return {"ok": False, "error": "路径不能包含空字符"}
+    if not path.startswith("/"):
+        return {"ok": False, "error": "只能浏览 NAS 存储卷下的文件夹，如 /vol1/1000/漫画"}
+    real = os.path.realpath(path)
+    vol_root = _vol_root_of(real)
+    if vol_root is None or not os.path.isdir(vol_root):
+        return {"ok": False, "error": "只能浏览 NAS 存储卷下的文件夹，如 /vol1/1000/漫画"}
+    if real != vol_root and not real.startswith(vol_root + "/"):
+        return {"ok": False, "error": "只能浏览 NAS 存储卷下的文件夹，如 /vol1/1000/漫画"}
+    if not os.path.isdir(real):
+        return {"ok": False, "error": "文件夹不存在：%s" % path}
+    try:
+        items = list(os.scandir(real))
+    except PermissionError:
+        return {"ok": False, "error": "permission", "path": real}
+    except OSError:
+        return {"ok": False, "error": "打不开该文件夹：%s" % path}
+    entries = []
+    for item in items:
+        try:
+            if not item.is_dir(follow_symlinks=True):
+                continue
+        except OSError:
+            continue
+        if _vol_root_of(os.path.realpath(item.path)) is None:
+            continue
+        entries.append({"name": item.name, "path": item.path})
+    entries.sort(key=lambda e: _natural_key(e["name"]))
+    parent = os.path.dirname(real) if real != vol_root else ""
+    _canonical, verr = validate_book_folder(real)
+    return {"ok": True, "path": real, "parent": parent,
+            "entries": entries, "can_select": verr == ""}
 
 
 def scan_books(force=False):
@@ -1477,6 +1547,10 @@ class Handler(BaseHTTPRequestHandler):
                 "readable": readable,
                 "error": error,
             })
+        elif path == "/api/browse":
+            qs = urllib.parse.parse_qs(
+                urllib.parse.urlparse(self.path).query)
+            send_json(self, browse_dirs(qs.get("path", [""])[0]))
         elif path.startswith("/api/file/"):
             book_id = path[len("/api/file/"):]
             self._serve_book_file(book_id)

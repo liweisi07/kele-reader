@@ -149,6 +149,11 @@ img { display: block; max-width: 100%; }
 .btn:disabled { opacity: .5; cursor: default; }
 /* 设置卡片里的“返回书架”按钮 */
 .card .back-home-btn { margin-bottom: 12px; }
+/* 文件夹选择器：点开选路径 */
+.picker { margin-top: 12px; border: 1px solid #e3ddcf; border-radius: 10px; padding: 12px; }
+.picker-path { font-size: 15px; font-weight: 600; margin-bottom: 10px; word-break: break-all; }
+.picker-list { display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; max-height: 260px; overflow: auto; }
+.picker-item { text-align: left; min-height: 44px; padding: 10px 12px; font-size: 15px; background: #faf8f2; color: #101828; border: 1px solid #e3ddcf; border-radius: 8px; word-break: break-all; }
 .empty { text-align: center; color: #888; padding: 48px 16px; font-size: 15px; }
 .error { background: #fdecea; color: #8f1d17; border: 1px solid #f5c6c2; border-radius: 10px; padding: 12px 14px; font-size: 14px; margin-bottom: 16px; }
 .toast {
