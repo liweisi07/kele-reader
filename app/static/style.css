@@ -209,7 +209,19 @@ img { display: block; max-width: 100%; }
 .chapter-nav .ch-pos { flex: 1.4; text-align: center; font-size: 13px; color: #d7dce6; white-space: nowrap; overflow: hidden; }
 /* 翻页行：原有上一页/下一页、字号、缩放 */
 .page-nav { display: flex; align-items: center; gap: 4px; width: 100%; justify-content: space-between; }
-.toolbar .pos { flex: 1.4; text-align: center; font-size: 13px; color: #d7dce6; white-space: nowrap; overflow: hidden; }
+/* 翻页行布局（2026-12-04）：上一页贴最左、下一页贴最右，中间是页码+字号/缩放。
+   原来所有按钮 flex:1 均分宽度，A+ 一直占着最右边，下一页被挤到中间偏右。 */
+.toolbar .page-nav .tb-btn { flex: 0 0 auto; min-width: 40px; padding: 6px 2px; }
+.toolbar .page-nav #prev-btn { order: 1; min-width: 60px; font-size: 14px; }
+.toolbar .page-nav #pos-label { order: 2; flex-grow: 1; flex-shrink: 1; flex-basis: 0%; min-width: 0; }
+.toolbar .page-nav #toc-btn,
+.toolbar .page-nav #font-minus,
+.toolbar .page-nav #font-plus,
+.toolbar .page-nav #zoom-out,
+.toolbar .page-nav #zoom-in,
+.toolbar .page-nav #zoom-fit { order: 3; }
+.toolbar .page-nav #next-btn { order: 4; min-width: 60px; font-size: 14px; }
+.toolbar .pos { flex: 1; text-align: center; font-size: 13px; color: #d7dce6; white-space: nowrap; overflow: hidden; }
 .toolbar .slider-row { display: flex; align-items: center; gap: 4px; }
 /* ---------- TXT 小说章节目录（右侧滑出） ---------- */
 .toc-backdrop {
