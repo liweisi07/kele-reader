@@ -59,7 +59,7 @@ STATIC_DIR = os.path.join(APP_DIR, "static")
 sys.path.insert(0, VENDOR_DIR)
 sys.path.insert(0, APP_DIR)
 
-VERSION = "1.0.14"
+VERSION = "1.0.15"
 APPNAME = "kele-reader"
 DEFAULT_PORT = 18090
 DEFAULT_HTTPS_PORT = 18093

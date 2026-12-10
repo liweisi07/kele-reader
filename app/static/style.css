@@ -231,6 +231,31 @@ img { display: block; max-width: 100%; }
 .toolbar .page-nav #next-btn { order: 4; min-width: 60px; font-size: 14px; }
 .toolbar .pos { flex: 1; text-align: center; font-size: 13px; color: #d7dce6; white-space: nowrap; overflow: hidden; }
 .toolbar .slider-row { display: flex; align-items: center; gap: 4px; }
+/* ---------- 顶栏/底栏轻触显隐（1.0.15） ---------- */
+/* 平时隐藏，轻触内容区弹出；滑入滑出 + 淡入淡出 250ms。
+   顶栏改成绝对定位盖在内容区上（原来是文档流里的 sticky，
+   隐藏后会留一条 56px 空带）；内容区用 padding-top 顶开，
+   顶栏显示时内容从顶栏下方开始，隐藏时顶满全屏。
+   visibility 带 250ms 延迟：隐藏时先滑出去再变不可见，
+   隐藏期间 pointer-events:none，不拦截手指点下面的内容。 */
+.reader-page { position: relative; }
+.reader-page .topbar {
+  position: absolute; top: 0; left: 0; right: 0;
+  transition: transform .25s ease, opacity .25s ease, visibility 0s;
+}
+.reader-page .viewer { padding-top: 56px; transition: padding-top .25s ease; }
+.reader-page .toolbar {
+  transition: transform .25s ease, opacity .25s ease, visibility 0s;
+}
+.reader-page.bars-hidden .topbar {
+  transform: translateY(-100%); opacity: 0; visibility: hidden; pointer-events: none;
+  transition: transform .25s ease, opacity .25s ease, visibility 0s .25s;
+}
+.reader-page.bars-hidden .toolbar {
+  transform: translateY(105%); opacity: 0; visibility: hidden; pointer-events: none;
+  transition: transform .25s ease, opacity .25s ease, visibility 0s .25s;
+}
+.reader-page.bars-hidden .viewer { padding-top: 0; }
 /* ---------- TXT 小说章节目录（右侧滑出） ---------- */
 .toc-backdrop {
   position: fixed; inset: 0; z-index: 30; background: rgba(0,0,0,.45);

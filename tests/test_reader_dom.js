@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/* 可乐阅读阅读器前端测试（1.0.14）：手写最小 DOM 桩 + 真实 reader.js。
+/* 可乐阅读阅读器前端测试（1.0.15）：手写最小 DOM 桩 + 真实 reader.js。
  * 沙箱没有 jsdom，这里不用任何依赖：用 vm 跑真实 reader.js，桩只提供
  * 它真正用到的那点 DOM/fetch/pdfjs 接口。
  * 覆盖：
@@ -8,6 +8,9 @@
  *  B. 底部页码输入跳转：合法页码、越界夹取、非数字、回车与失焦、
  *     翻页后输入框同步、输入时不被后台更新抢走
  *  C. PDF 与 TXT 的页码输入跳转；EPUB 仍显示“已读 N%”，不出页码框
+ *  F. 顶栏/底栏轻触显隐：默认隐藏、轻触切换两次、滑动翻页不动、
+ *     点按钮/顶栏/底栏/滑块不切换、长按与多指不切换、触摸后合成
+ *     的鼠标事件不重复切换、鼠标点按切换、EPUB 里轻触也切换
  * 用法：node tests/test_reader_dom.js
  */
 'use strict';
@@ -119,6 +122,12 @@ function makeDocument() {
     body: null,
     _listeners: {},
     addEventListener(t, fn) { (this._listeners[t] = this._listeners[t] || []).push(fn); },
+    dispatch(t, ev) {
+      const list = this._listeners[t] || [];
+      const e = Object.assign({ target: this, preventDefault() {} }, ev || {});
+      for (const fn of list) fn(e);
+      return e;
+    },
     getElementById(id) {
       if (!byId[id]) {
         const tag = /slider|page-input/.test(id) ? 'input'
@@ -162,6 +171,8 @@ function makeDocument() {
   doc.documentElement = new El('html');
   doc.scrollingElement = doc.documentElement;
   registry.push(doc.body, doc.documentElement);
+  // 还原 reader.html：body 初始就是 bars-hidden（默认隐藏顶栏/底栏）
+  doc.getElementById('body').classList.add('reader-page', 'bars-hidden');
   ACTIVE_DOC = doc;
   return { doc, byId, registry };
 }
@@ -223,6 +234,14 @@ async function loadReader(scenario) {
     scrollingElement: null,
     body: { innerText: '' },
     querySelector: () => null,
+    _listeners: {},
+    addEventListener(t, fn) { (this._listeners[t] = this._listeners[t] || []).push(fn); },
+    dispatch(t, ev) {
+      const list = this._listeners[t] || [];
+      const e = Object.assign({ target: this, preventDefault() {} }, ev || {});
+      for (const fn of list) fn(e);
+      return e;
+    },
   };
   epubDoc.scrollingElement = epubDoc.documentElement;
   epubDoc.documentElement.scrollHeight = 1000;
@@ -472,6 +491,121 @@ async function testEpubNoJump() {
     'pos=' + byId['pos-label'].textContent);
 }
 
+/* ---------------- F. 顶栏/底栏轻触显隐（1.0.15） ---------------- */
+async function testBarsToggle() {
+  console.log('\n-- F. 顶栏/底栏轻触显隐 --');
+  // 静态检查：HTML 默认隐藏、CSS 里有滑入滑出过渡
+  const html = fs.readFileSync(path.join(__dirname, '..', 'app', 'static', 'reader.html'), 'utf-8');
+  const css = fs.readFileSync(path.join(__dirname, '..', 'app', 'static', 'style.css'), 'utf-8');
+  check('F0a reader.html 里 body 默认带 bars-hidden',
+    html.indexOf('class="reader-page bars-hidden"') !== -1);
+  check('F0b CSS 里顶栏/底栏有滑入滑出 + 淡入淡出过渡',
+    css.indexOf('bars-hidden') !== -1
+    && css.indexOf('translateY(-100%)') !== -1
+    && css.indexOf('translateY(105%)') !== -1
+    && css.indexOf('transition: transform') !== -1);
+
+  const scenario = {
+    book: { id: 'img1', title: '漫画', format: 'img', folder: 'f' },
+    savedLoc: 5, total: 10,
+  };
+  const { doc, byId, viewer } = await loadReader(scenario);
+  const imgEl = byId['img-page'];
+  const slider = byId['img-slider'];
+  const bodyEl = byId['body'];
+  const barsHidden = () => bodyEl.classList.contains('bars-hidden');
+  const tapDoc = (x0, y0, x1, y1, target) => {
+    doc.dispatch('touchstart', { touches: [{ clientX: x0, clientY: y0 }], target: target || imgEl });
+    if (x1 !== undefined) doc.dispatch('touchmove', { touches: [{ clientX: x1, clientY: y1 }] });
+    doc.dispatch('touchend', { changedTouches: [{ clientX: x1 === undefined ? x0 : x1, clientY: y1 === undefined ? y0 : y1 }] });
+  };
+  const clickDoc = (x0, y0, x1, y1, target) => {
+    doc.dispatch('mousedown', { button: 0, clientX: x0, clientY: y0, target: target || imgEl });
+    doc.dispatch('mouseup', { button: 0, clientX: x1 === undefined ? x0 : x1, clientY: y1 === undefined ? y0 : y1, target: target || imgEl });
+  };
+
+  check('F0 初始默认隐藏', barsHidden() === true
+    && doc.body.attributes['data-test-bars'] === 'hidden',
+    'bars=' + doc.body.attributes['data-test-bars']);
+
+  // 纯鼠标点按（场景里还没碰过触摸）：点按切换显隐，拖动不切换
+  clickDoc(100, 200);
+  check('F1a 鼠标点按内容区弹出顶栏/底栏', barsHidden() === false);
+  clickDoc(100, 200);
+  check('F1b 再点按一次收起', barsHidden() === true);
+  clickDoc(100, 200, 300, 200);
+  check('F1c 鼠标拖动不切换显隐', barsHidden() === true);
+
+  // 轻触切换显隐两次
+  tapDoc(100, 200);
+  check('F2a 轻触弹出', barsHidden() === false);
+  tapDoc(100, 200);
+  check('F2b 再轻触收起', barsHidden() === true);
+
+  // 轻触后立即来的合成鼠标事件不重复切换
+  tapDoc(100, 200); // 弹出
+  check('F3a 轻触弹出', barsHidden() === false);
+  clickDoc(100, 200); // 触摸后 800ms 内的鼠标事件是合成的，应忽略
+  check('F3b 合成鼠标事件不重复切换', barsHidden() === false);
+  tapDoc(100, 200); // 收起，回到隐藏
+  check('F3c 再轻触收起', barsHidden() === true);
+
+  // 滑动翻页时顶栏/底栏不动（先弹出，再左滑翻页）
+  tapDoc(100, 200);
+  check('F4a 先轻触弹出', barsHidden() === false);
+  tapDoc(100, 200, -100, 200); // 左滑 200px：位移大，不算轻触
+  check('F4b 左滑不切换显隐', barsHidden() === false);
+  viewer.dispatch('touchstart', { touches: [{ clientX: 100, clientY: 200 }], target: imgEl });
+  viewer.dispatch('touchend', { changedTouches: [{ clientX: -100, clientY: 200 }] });
+  check('F4c 左滑照常翻到第 6 页', imgPageOf(byId) === 6, 'got ' + imgPageOf(byId));
+  check('F4d 翻页后顶栏/底栏仍显示', barsHidden() === false);
+
+  // 点按钮 / 顶栏 / 底栏 / 滑块不切换
+  const btn = doc.createElement('button');
+  tapDoc(100, 200, undefined, undefined, btn);
+  check('F5a 点按钮不切换显隐', barsHidden() === false);
+  const topbar = doc.createElement('header');
+  topbar.classList.add('topbar');
+  tapDoc(100, 20, undefined, undefined, topbar);
+  check('F5b 点顶栏不切换显隐', barsHidden() === false);
+  const toolbar = doc.createElement('footer');
+  toolbar.classList.add('toolbar');
+  tapDoc(100, 600, undefined, undefined, toolbar);
+  check('F5c 点底栏不切换显隐', barsHidden() === false);
+  tapDoc(100, 20, undefined, undefined, slider);
+  check('F5d 点滑块不切换显隐', barsHidden() === false);
+  tapDoc(100, 200); // 收起
+  check('F5e 轻触收起恢复隐藏', barsHidden() === true);
+
+  // 长按、多指不切换
+  doc.dispatch('touchstart', { touches: [{ clientX: 100, clientY: 200 }], target: imgEl });
+  await sleep(600);
+  doc.dispatch('touchend', { changedTouches: [{ clientX: 100, clientY: 200 }] });
+  check('F6a 长按 600ms 不切换显隐', barsHidden() === true);
+  doc.dispatch('touchstart', { touches: [{ clientX: 100, clientY: 200 }], target: imgEl });
+  doc.dispatch('touchmove', { touches: [{ clientX: 100, clientY: 200 }, { clientX: 150, clientY: 200 }] });
+  doc.dispatch('touchend', { changedTouches: [{ clientX: 100, clientY: 200 }] });
+  check('F6b 多指触摸不切换显隐', barsHidden() === true);
+
+  // EPUB：iframe 里的轻触也能切换（父文档收不到 iframe 里的触摸）
+  const epubScenario = {
+    book: { id: 'epub1', title: '电子书', format: 'epub', folder: 'f' },
+    savedLoc: 0, total: 1,
+  };
+  const epub = await loadReader(epubScenario);
+  const epubBody = epub.byId['body'];
+  const epubHidden = () => epubBody.classList.contains('bars-hidden');
+  check('F7a EPUB 场景初始也是隐藏', epubHidden() === true);
+  epub.epubDoc.dispatch('touchstart',
+    { touches: [{ clientX: 100, clientY: 200 }], target: epub.epubDoc.documentElement });
+  epub.epubDoc.dispatch('touchend', { changedTouches: [{ clientX: 100, clientY: 200 }] });
+  check('F7b EPUB 里轻触弹出顶栏/底栏', epubHidden() === false);
+  epub.epubDoc.dispatch('touchstart',
+    { touches: [{ clientX: 100, clientY: 200 }], target: epub.epubDoc.documentElement });
+  epub.epubDoc.dispatch('touchend', { changedTouches: [{ clientX: 100, clientY: 200 }] });
+  check('F7c EPUB 里再轻触收起', epubHidden() === true);
+}
+
 (async () => {
   try {
     await testImgSwipe();
@@ -479,6 +613,7 @@ async function testEpubNoJump() {
     await testTxtPageInput();
     await testPdfPageInput();
     await testEpubNoJump();
+    await testBarsToggle();
   } catch (e) {
     FAIL++;
     console.log('FAIL 未捕获异常：' + (e && e.stack || e));

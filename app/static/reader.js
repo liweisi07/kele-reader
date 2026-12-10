@@ -112,6 +112,89 @@
     document.title = t + ' — 可乐阅读';
   }
 
+  /* ---------- 顶栏/底栏轻触显隐（1.0.15） ---------- */
+  // 平时隐藏，轻触内容区切换显示/隐藏；滑入滑出 + 淡入淡出 250ms
+  // （样式在 style.css，由 body 上的 bars-hidden 控制）。
+  // 轻触判定：单指、按下到松开 ≤500ms、横向与纵向位移都 <10px。
+  // 滑动翻页、滚动、选字、多指、长按都不触发；触点落在 input /
+  // button / 链接 / 滑块 / 顶栏 / 底栏 / 目录上时，按控件本身
+  // 行为走，不切换显隐。没有自动隐藏计时器：在底栏输页码时
+  // 不会被突然藏起来。桌面鼠标也支持：点按内容区同样切换
+  // （与触摸同一套判定；触摸后浏览器合成的鼠标事件要忽略，
+  // 否则一次轻触会切换两次、等于没切）。
+  var BARS_TAP_MAX_MOVE = 10;
+  var BARS_TAP_MAX_MS = 500;
+  var lastTouchEndAt = 0; // 上次触摸结束时间：800ms 内的鼠标事件视为合成事件
+  function barsVisible() { return !body.classList.contains('bars-hidden'); }
+  function setBarsHidden(hidden) {
+    body.classList.toggle('bars-hidden', hidden);
+    document.body.setAttribute('data-test-bars', hidden ? 'hidden' : 'shown');
+  }
+  function toggleBars() { setBarsHidden(barsVisible()); }
+  function barsTapIgnored(target) {
+    if (!target || !target.closest) return false;
+    return !!target.closest(
+      'input,button,a,select,textarea,.page-slider,.topbar,.toolbar,#toc-panel,#toc-backdrop');
+  }
+  // 给一个文档挂轻触/点按监听：主文档 + EPUB/AZW3 的 iframe 文档
+  // （iframe 里的触摸不会冒泡到父文档，必须在里面也挂一份）。
+  function attachBarsTap(doc) {
+    if (!doc || typeof doc.addEventListener !== 'function') return;
+    if (doc.__barsTapAttached) return;
+    doc.__barsTapAttached = true;
+    var t = { x: 0, y: 0, t: 0, maxDx: 0, maxDy: 0, multi: false, active: false };
+    var m = { x: 0, y: 0, t: 0, down: false };
+    doc.addEventListener('touchstart', function (e) {
+      if (!e.touches || e.touches.length !== 1) { t.active = false; t.multi = true; return; }
+      if (barsTapIgnored(e.target)) { t.active = false; return; }
+      t.active = true; t.multi = false;
+      t.x = e.touches[0].clientX; t.y = e.touches[0].clientY;
+      t.t = Date.now(); t.maxDx = 0; t.maxDy = 0;
+    }, { passive: true });
+    doc.addEventListener('touchmove', function (e) {
+      if (!t.active) return;
+      if (!e.touches || e.touches.length !== 1) { t.multi = true; return; }
+      var dx = Math.abs(e.touches[0].clientX - t.x);
+      var dy = Math.abs(e.touches[0].clientY - t.y);
+      if (dx > t.maxDx) t.maxDx = dx;
+      if (dy > t.maxDy) t.maxDy = dy;
+    }, { passive: true });
+    doc.addEventListener('touchend', function (e) {
+      lastTouchEndAt = Date.now();
+      if (!t.active) return;
+      t.active = false;
+      if (t.multi) return;
+      if (Date.now() - t.t > BARS_TAP_MAX_MS) return;
+      var dx = t.maxDx, dy = t.maxDy;
+      if (e.changedTouches && e.changedTouches.length) {
+        dx = Math.max(dx, Math.abs(e.changedTouches[0].clientX - t.x));
+        dy = Math.max(dy, Math.abs(e.changedTouches[0].clientY - t.y));
+      }
+      if (dx >= BARS_TAP_MAX_MOVE || dy >= BARS_TAP_MAX_MOVE) return;
+      toggleBars();
+    }, { passive: true });
+    doc.addEventListener('touchcancel', function () { t.active = false; }, { passive: true });
+    doc.addEventListener('mousedown', function (e) {
+      if (Date.now() - lastTouchEndAt < 800) return;
+      if (e.button !== 0) return;
+      if (barsTapIgnored(e.target)) { m.down = false; return; }
+      m.down = true; m.x = e.clientX; m.y = e.clientY; m.t = Date.now();
+    });
+    doc.addEventListener('mouseup', function (e) {
+      if (Date.now() - lastTouchEndAt < 800) return;
+      if (!m.down) return;
+      m.down = false;
+      if (Date.now() - m.t > BARS_TAP_MAX_MS) return;
+      if (Math.abs(e.clientX - m.x) >= BARS_TAP_MAX_MOVE) return;
+      if (Math.abs(e.clientY - m.y) >= BARS_TAP_MAX_MOVE) return;
+      toggleBars();
+    });
+  }
+  attachBarsTap(document);
+  // 初始状态：默认隐藏（reader.html 里 body 已带 bars-hidden，
+  // 这里只同步测试标记；横竖屏切换不碰状态，不会乱弹）。
+  setBarsHidden(body.classList.contains('bars-hidden'));
+
   /* ---------- 进度保存（2 秒节流 + 页面隐藏时保存） ---------- */
   // 会话过期（401）直接回登录页，登录后按 next 回到这本书。
   function redirectToLogin() {
@@ -460,6 +543,9 @@
       var de = doc.documentElement;
       var scrollEl = doc.scrollingElement || de;
       document.body.setAttribute('data-test-epub', '1');
+      // EPUB 内容在 iframe 里：父文档收不到里面的触摸，轻触显隐
+      // 也要在这里挂一份（attachBarsTap 自带防重复）。
+      attachBarsTap(doc);
       // 恢复滚动位置（只认新模型存的小数；旧 CFI 忽略）
       if (!epubRestored && typeof savedLoc === 'number' && savedLoc > 0 && savedLoc < 1) {
         epubRestored = true;
@@ -851,6 +937,8 @@
       var de = doc.documentElement;
       var scrollEl = doc.scrollingElement || de;
       document.body.setAttribute('data-test-azw3', '1');
+      // 与 EPUB 同理：iframe 里的轻触也要能切换顶栏/底栏。
+      attachBarsTap(doc);
       // 恢复滚动位置
       if (!azw3Restored && typeof savedLoc === 'number' && savedLoc > 0 && savedLoc < 1) {
         azw3Restored = true;
