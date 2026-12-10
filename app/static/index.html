@@ -95,6 +95,44 @@
     <p class="muted" id="https-status" style="margin: 10px 0 0;"></p>
   </div>
 
+  <div id="totp-card" class="card hidden">
+    <button class="btn secondary back-home-btn" type="button">‹ 返回书架</button>
+    <h2>两步验证</h2>
+    <p>开启后登录除了账号密码，还要输入手机验证器 App 里的 6 位验证码；验证器丢了可用恢复码登录。</p>
+    <p class="muted" id="totp-status" style="margin: 10px 0;"></p>
+    <div id="totp-enable-box">
+      <button class="btn" id="totp-begin-btn" type="button">启用两步验证</button>
+      <div id="totp-setup-box" class="hidden" style="margin-top: 12px;">
+        <p>在验证器 App 里手动添加账号，密钥是：</p>
+        <p><code id="totp-secret" style="word-break: break-all; font-size: 15px;"></code></p>
+        <p class="muted">也可以在验证器 App 里选“输入设置密钥/导入链接”，粘贴下面这行：</p>
+        <p><code id="totp-uri" style="word-break: break-all; font-size: 12px;"></code></p>
+        <div class="field">
+          <label for="totp-confirm-code">验证码</label>
+          <input type="text" id="totp-confirm-code" inputmode="numeric" autocomplete="one-time-code" placeholder="验证器 App 里的 6 位验证码">
+        </div>
+        <button class="btn" id="totp-confirm-btn" type="button">确认启用</button>
+      </div>
+      <div id="totp-recovery-box" class="hidden" style="margin-top: 12px;">
+        <p><strong>恢复码只显示一次，请抄好存在安全的地方：</strong></p>
+        <p id="totp-recovery-codes" style="font-size: 16px; line-height: 1.9;"></p>
+        <p class="muted">每个恢复码只能用一次，登录时输在验证码框里即可；用完就失效。</p>
+      </div>
+    </div>
+    <div id="totp-disable-box" class="hidden">
+      <div class="field">
+        <label for="totp-disable-pass">当前密码</label>
+        <input type="password" id="totp-disable-pass" autocomplete="current-password" placeholder="当前密码">
+      </div>
+      <div class="field">
+        <label for="totp-disable-code">验证码（或恢复码）</label>
+        <input type="text" id="totp-disable-code" inputmode="numeric" autocomplete="one-time-code" placeholder="6 位验证码或恢复码">
+      </div>
+      <button class="btn secondary" id="totp-disable-btn" type="button">关闭两步验证</button>
+    </div>
+    <p class="muted" id="totp-op-status" style="margin: 10px 0 0;"></p>
+  </div>
+
   <div class="searchbar">
     <input type="search" id="search-input" placeholder="搜索书名…" autocomplete="off">
     <select id="sort-select" aria-label="排序">

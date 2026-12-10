@@ -7,11 +7,14 @@ Exits 0 only when every check passes.
 """
 
 import base64
+import hashlib
+import hmac
 import json
 import os
 import shutil
 import signal
 import ssl
+import struct
 import subprocess
 import sys
 import time
@@ -204,6 +207,7 @@ def main():
     try:
         run_large_epub_phase()
         run_https_phase()
+        run_totp_phase()
     finally:
         _cleanup_fake_vol()
     failed = [c for c in CHECKS if not c[1]]
@@ -895,6 +899,189 @@ def run_https_phase():
         status, _h, _d = http("/login")
         check("http still serves /login after cert removed",
               status == 200, "(%d)" % status)
+    finally:
+        stop_server(proc)
+
+
+def _test_totp_code(secret, when=None):
+    """测试用的独立 TOTP 实现（与服务端代码分开写，交叉验证）。"""
+    if when is None:
+        when = time.time()
+    text = secret.upper()
+    text += "=" * (-len(text) % 8)
+    key = base64.b32decode(text)
+    counter = int(when // 30)
+    digest = hmac.new(key, struct.pack(">Q", counter),
+                      hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    value = (struct.unpack(">I", digest[offset:offset + 4])[0]
+             & 0x7FFFFFFF) % 10 ** 6
+    return "%06d" % value
+
+
+def login_with_code(code, username="admin", password="admin"):
+    """带验证码登录；成功时把会话 cookie 存进全局 COOKIE。"""
+    global COOKIE
+    status, hdrs, data = http_json(
+        "/api/login", method="POST",
+        body={"username": username, "password": password, "code": code})
+    set_cookie = (hdrs.get("Set-Cookie") or "")
+    token = None
+    for part in set_cookie.split(";"):
+        part = part.strip()
+        if part.startswith("kele_session="):
+            token = part.split("=", 1)[1]
+            break
+    if status == 200 and token:
+        COOKIE = "kele_session=" + token
+    return status, data
+
+
+def run_totp_phase():
+    """两步验证 TOTP（1.0.12）：启用→无码被挡→有码能登→恢复码登录且
+    一次失效→改密码不影响 2FA→关闭→登录恢复正常。"""
+    global COOKIE
+    proc = start_server()
+    try:
+        status, data = login()
+        check("totp phase: login ok before enable",
+              status == 200 and data.get("ok") is True, "(%d)" % status)
+        status, _h, data = http_json("/api/settings")
+        check("totp disabled by default + https settings present",
+              (data.get("totp") or {}).get("enabled") is False
+              and "https" in data, "(%s)" % (data.get("totp"),))
+
+        # 错码确认不启用。
+        status, _h, data = http_json("/api/totp/begin", method="POST")
+        check("totp begin -> 200 + secret + otpauth url",
+              status == 200 and len(data.get("secret") or "") == 32
+              and (data.get("otpauth_url") or "").startswith(
+                  "otpauth://totp/"), "(%d)" % status)
+        status, _h, data = http_json(
+            "/api/totp/confirm", method="POST", body={"code": "000000"})
+        check("totp confirm wrong code -> 401",
+              status == 401 and data.get("error") == "验证码不对",
+              "(%d %s)" % (status, data.get("error")))
+        status, _h, data = http_json("/api/settings")
+        check("totp still disabled after wrong confirm",
+              (data.get("totp") or {}).get("enabled") is False,
+              "(%s)" % (data.get("totp"),))
+
+        # 正确验证码确认启用，拿到 10 个恢复码。
+        status, _h, data = http_json("/api/totp/begin", method="POST")
+        secret = data.get("secret") or ""
+        code = _test_totp_code(secret)
+        status, _h, data = http_json(
+            "/api/totp/confirm", method="POST", body={"code": code})
+        recovery = data.get("recovery_codes") or []
+        check("totp confirm right code -> 200 + 10 recovery codes",
+              status == 200 and data.get("ok") is True
+              and len(recovery) == 10
+              and all(len(c) == 9 and c[4] == "-"
+                      for c in recovery),
+              "(%d %d)" % (status, len(recovery)))
+        status, _h, data = http_json("/api/settings")
+        check("totp enabled after confirm, 10 codes left",
+              (data.get("totp") or {}).get("enabled") is True
+              and (data.get("totp") or {}).get("recovery_codes_left")
+              == 10, "(%s)" % (data.get("totp"),))
+        status, _h, data = http_json("/api/totp/begin", method="POST")
+        check("totp begin while enabled -> 400",
+              status == 400, "(%d)" % status)
+
+        # 退出后：无码登录被挡，错码拒绝，正码能登。
+        status, _h, _d = http_json("/api/logout", method="POST")
+        COOKIE = None
+        status, data = login()
+        check("login without code when 2FA on -> need_2fa, no session",
+              status == 200 and data.get("ok") is False
+              and data.get("need_2fa") is True and COOKIE is None,
+              "(%d %s)" % (status, data))
+        status, data = login_with_code("000000")
+        check("login wrong code -> 401 验证码不对",
+              status == 401 and data.get("error") == "验证码不对",
+              "(%d %s)" % (status, data.get("error")))
+        status, data = login_with_code(_test_totp_code(secret))
+        check("login right code -> 200 + session",
+              status == 200 and data.get("ok") is True
+              and COOKIE is not None, "(%d)" % status)
+
+        # 改密码不影响 2FA：开关还在，新密码 + 验证码能登。
+        status, _h, data = http_json(
+            "/api/change-password", method="POST",
+            body={"current_password": "admin",
+                  "new_username": "", "new_password": "newpass123"})
+        check("change password with 2FA on -> 200",
+              status == 200 and data.get("ok") is True, "(%d)" % status)
+        status, _h, data = http_json("/api/settings")
+        check("totp still enabled after password change",
+              (data.get("totp") or {}).get("enabled") is True
+              and (data.get("totp") or {}).get("recovery_codes_left")
+              == 10, "(%s)" % (data.get("totp"),))
+        status, _h, _d = http_json("/api/logout", method="POST")
+        COOKIE = None
+        status, data = login_with_code(_test_totp_code(secret),
+                                       password="newpass123")
+        check("login new password + code -> 200",
+              status == 200 and data.get("ok") is True, "(%d)" % status)
+        status, _h, data = http_json(
+            "/api/change-password", method="POST",
+            body={"current_password": "newpass123",
+                  "new_username": "", "new_password": "admin"})
+        check("change password back to admin -> 200",
+              status == 200 and data.get("ok") is True, "(%d)" % status)
+
+        # 恢复码登录：能登一次，用完即失效。
+        status, _h, _d = http_json("/api/logout", method="POST")
+        COOKIE = None
+        first_code = recovery[0]
+        status, data = login_with_code(first_code)
+        check("login with recovery code -> 200",
+              status == 200 and data.get("ok") is True, "(%d)" % status)
+        status, _h, data = http_json("/api/settings")
+        check("recovery codes left 9 after one use",
+              (data.get("totp") or {}).get("recovery_codes_left") == 9,
+              "(%s)" % (data.get("totp"),))
+        status, _h, _d = http_json("/api/logout", method="POST")
+        COOKIE = None
+        status, data = login_with_code(first_code)
+        check("used recovery code rejected -> 401",
+              status == 401 and data.get("error") == "验证码不对",
+              "(%d %s)" % (status, data.get("error")))
+
+        # 关闭：错密码 / 错码拒绝，对了才关；关完登录恢复正常。
+        status, data = login_with_code(_test_totp_code(secret))
+        check("login right code again -> 200",
+              status == 200 and data.get("ok") is True, "(%d)" % status)
+        status, _h, data = http_json(
+            "/api/totp/disable", method="POST",
+            body={"current_password": "wrong",
+                  "code": _test_totp_code(secret)})
+        check("totp disable wrong password -> 401",
+              status == 401 and data.get("error") == "当前密码不对",
+              "(%d %s)" % (status, data.get("error")))
+        status, _h, data = http_json(
+            "/api/totp/disable", method="POST",
+            body={"current_password": "admin", "code": "000000"})
+        check("totp disable wrong code -> 401",
+              status == 401 and data.get("error") == "验证码不对",
+              "(%d %s)" % (status, data.get("error")))
+        status, _h, data = http_json(
+            "/api/totp/disable", method="POST",
+            body={"current_password": "admin",
+                  "code": _test_totp_code(secret)})
+        check("totp disable right password+code -> 200",
+              status == 200 and data.get("ok") is True, "(%d)" % status)
+        status, _h, data = http_json("/api/settings")
+        check("totp disabled after disable, 0 codes left",
+              (data.get("totp") or {}).get("enabled") is False
+              and (data.get("totp") or {}).get("recovery_codes_left")
+              == 0, "(%s)" % (data.get("totp"),))
+        status, _h, _d = http_json("/api/logout", method="POST")
+        COOKIE = None
+        status, data = login()
+        check("login without code works after disable",
+              status == 200 and data.get("ok") is True, "(%d)" % status)
     finally:
         stop_server(proc)
 

@@ -21,6 +21,8 @@
   * 账号密码：默认 admin/admin，首次运行即写入加盐哈希；
     设置页可改账号密码，登录后用 HttpOnly 会话 cookie 保持
     30 天，未登录打不开任何页面与接口。
+  * 两步验证：设置页可开 TOTP（验证器 App + 6 位验证码，另有 10 个
+    一次性恢复码）；开了之后登录要账号密码加验证码。
   * PWA：manifest + service worker，手机浏览器“添加到主屏幕”
     后可全屏打开，像原生应用一样。
 
@@ -28,6 +30,7 @@
 设置页与阅读页只应在局域网内访问，不要把端口映射到公网。
 """
 
+import base64
 import hashlib
 import hmac
 import html
@@ -39,6 +42,7 @@ import re
 import secrets
 import shutil
 import ssl
+import struct
 import sys
 import threading
 import time
@@ -55,7 +59,7 @@ STATIC_DIR = os.path.join(APP_DIR, "static")
 sys.path.insert(0, VENDOR_DIR)
 sys.path.insert(0, APP_DIR)
 
-VERSION = "1.0.11"
+VERSION = "1.0.12"
 APPNAME = "kele-reader"
 DEFAULT_PORT = 18090
 DEFAULT_HTTPS_PORT = 18093
@@ -166,6 +170,9 @@ def load_config():
             if _valid_auth(data.get("auth")):
                 with _config_lock:
                     _config["auth"] = data["auth"]
+                    # 旧版 auth 没有 2FA 字段：补默认（未启用、无恢复码）。
+                    _config["auth"].setdefault("totp_secret", "")
+                    _config["auth"].setdefault("recovery_codes", [])
     except (OSError, ValueError):
         pass
     if not existed and not _config.get("book_folder"):
@@ -339,10 +346,12 @@ def _hash_password(password, salt):
     return hashlib.sha256((salt + password).encode("utf-8")).hexdigest()
 
 
-def _new_auth(username, password):
+def _new_auth(username, password, totp_secret="", recovery_codes=None):
     salt = secrets.token_hex(16)
     return {"username": username, "salt": salt,
-            "password_hash": _hash_password(password, salt)}
+            "password_hash": _hash_password(password, salt),
+            "totp_secret": totp_secret or "",
+            "recovery_codes": list(recovery_codes or [])}
 
 
 def _valid_auth(auth):
@@ -386,10 +395,151 @@ def verify_login(username, password):
 
 
 def set_auth(username, password):
-    """改账号密码：只动 config 的 auth 段，书库与进度不受影响。"""
+    """改账号密码：只动 config 的 auth 段，书库、进度与 2FA 不受影响。"""
     with _config_lock:
-        _config["auth"] = _new_auth(username, password)
+        old = _config.get("auth")
+        totp_secret = (old.get("totp_secret") if isinstance(old, dict)
+                       else "")
+        recovery_codes = (old.get("recovery_codes")
+                          if isinstance(old, dict) else [])
+        _config["auth"] = _new_auth(
+            username, password,
+            totp_secret=totp_secret or "",
+            recovery_codes=recovery_codes or [])
     save_config()
+
+
+# --------------------------------------------------------------------------
+# 两步验证 TOTP（RFC 6238，纯标准库）
+# --------------------------------------------------------------------------
+
+TOTP_STEP = 30
+TOTP_DIGITS = 6
+TOTP_WINDOW = 1  # 校验容差 ±1 步（防手机与 NAS 时钟差）
+TOTP_ISSUER = "可乐阅读"
+RECOVERY_CODE_COUNT = 10
+# 启用流程的待确认密钥只放内存，不进 config，10 分钟过期。
+_PENDING_TOTP = {"secret": "", "created": 0}
+_PENDING_TOTP_TTL = 10 * 60
+
+
+def _b32_decode(secret):
+    """base32 解码（容忍小写与缺失的 = 填充）。"""
+    if not isinstance(secret, str):
+        raise ValueError("密钥无效")
+    text = "".join(secret.split()).upper()
+    text += "=" * (-len(text) % 8)
+    return base64.b32decode(text)
+
+
+def _totp_code(secret, when=None, digits=TOTP_DIGITS, step=TOTP_STEP):
+    """RFC 6238：secret 是 base32 密钥，when 是秒级时间戳。"""
+    if when is None:
+        when = time.time()
+    key = _b32_decode(secret)
+    counter = int(when // step)
+    msg = struct.pack(">Q", counter)
+    digest = hmac.new(key, msg, hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    value = (struct.unpack(">I", digest[offset:offset + 4])[0]
+             & 0x7FFFFFFF) % (10 ** digits)
+    return "%0*d" % (digits, value)
+
+
+def _totp_verify(secret, code, when=None, window=TOTP_WINDOW):
+    """验证码 6 位数字，允许 ±window 步容差。"""
+    if not isinstance(code, str):
+        return False
+    code = "".join(code.split())
+    if len(code) != TOTP_DIGITS or not code.isdigit():
+        return False
+    if when is None:
+        when = time.time()
+    try:
+        for delta in range(-window, window + 1):
+            expect = _totp_code(secret, when + delta * TOTP_STEP)
+            if hmac.compare_digest(expect, code):
+                return True
+    except (ValueError, TypeError):
+        return False
+    return False
+
+
+def _new_totp_secret():
+    """160 位随机密钥，base32（不带 = 填充，验证器 App 通用）。"""
+    return base64.b32encode(secrets.token_bytes(20)).decode("ascii").rstrip("=")
+
+
+def _totp_uri(username, secret):
+    label = urllib.parse.quote("%s:%s" % (TOTP_ISSUER, username), safe="")
+    issuer = urllib.parse.quote(TOTP_ISSUER, safe="")
+    return ("otpauth://totp/%s?secret=%s&issuer=%s"
+            % (label, secret, issuer))
+
+
+def _new_recovery_codes():
+    """10 个一次性恢复码：每码 8 位数字，显示成 1234-5678，存 sha256。"""
+    codes = []
+    stored = []
+    for _ in range(RECOVERY_CODE_COUNT):
+        raw = "%08d" % secrets.randbelow(10 ** 8)
+        codes.append(raw[:4] + "-" + raw[4:])
+        stored.append(hashlib.sha256(raw.encode("ascii")).hexdigest())
+    return codes, stored
+
+
+def _normalize_recovery_code(code):
+    if not isinstance(code, str):
+        return ""
+    text = "".join(code.split()).replace("-", "")
+    return text if len(text) == 8 and text.isdigit() else ""
+
+
+def _recovery_code_valid(code):
+    """恢复码是否在未用列表里（只查，不消耗）。"""
+    raw = _normalize_recovery_code(code)
+    if not raw:
+        return False
+    digest = hashlib.sha256(raw.encode("ascii")).hexdigest()
+    with _config_lock:
+        auth = _config.get("auth")
+        if not isinstance(auth, dict):
+            return False
+        return digest in (auth.get("recovery_codes") or [])
+
+
+def _consume_recovery_code(code):
+    """恢复码有效则消耗（用完即删）并返回 True，否则 False。"""
+    raw = _normalize_recovery_code(code)
+    if not raw:
+        return False
+    digest = hashlib.sha256(raw.encode("ascii")).hexdigest()
+    with _config_lock:
+        auth = _config.get("auth")
+        if not isinstance(auth, dict):
+            return False
+        stored = auth.get("recovery_codes") or []
+        if digest not in stored:
+            return False
+        auth["recovery_codes"] = [c for c in stored if c != digest]
+    save_config()
+    return True
+
+
+def _totp_enabled(auth=None):
+    if auth is None:
+        auth = get_auth()
+    return bool(isinstance(auth, dict) and auth.get("totp_secret"))
+
+
+def _totp_status(auth=None):
+    if auth is None:
+        auth = get_auth()
+    enabled = _totp_enabled(auth)
+    left = 0
+    if enabled and isinstance(auth, dict):
+        left = len(auth.get("recovery_codes") or [])
+    return {"enabled": enabled, "recovery_codes_left": left}
 
 
 def load_sessions():
@@ -1536,6 +1686,23 @@ class Handler(BaseHTTPRequestHandler):
             send_json(self, {"ok": False, "error": "账号或密码错误"},
                       status=401)
             return
+        auth = get_auth()
+        if _totp_enabled(auth):
+            # 已启用 2FA：没带验证码只回 need_2fa，不发会话；
+            # 验证码错回“验证码不对”；恢复码通过即消耗。
+            code = data.get("code")
+            if not isinstance(code, str) or not code.strip():
+                send_json(self, {"ok": False, "need_2fa": True}, status=200)
+                return
+            code = code.strip()
+            if _totp_verify(auth.get("totp_secret") or "", code):
+                pass
+            elif _consume_recovery_code(code):
+                pass
+            else:
+                send_json(self, {"ok": False, "error": "验证码不对"},
+                          status=401)
+                return
         token = create_session(username)
         send_json(self, {"ok": True, "username": username},
                   extra_headers=self._set_session_cookie(token))
@@ -1573,6 +1740,92 @@ class Handler(BaseHTTPRequestHandler):
         # 只保留当前会话，其它设备/浏览器要重新登录。
         destroy_other_sessions(self._session_token())
         send_json(self, {"ok": True, "username": username})
+
+    def _do_totp_begin(self, user):
+        """启用 2FA 第一步：生成随机密钥，只放内存待确认，不存盘。"""
+        if _totp_enabled():
+            send_json(self, {"ok": False, "error": "两步验证已启用"},
+                      status=400)
+            return
+        secret = _new_totp_secret()
+        _PENDING_TOTP["secret"] = secret
+        _PENDING_TOTP["created"] = time.time()
+        send_json(self, {"ok": True, "secret": secret,
+                         "otpauth_url": _totp_uri(user, secret)})
+
+    def _do_totp_confirm(self, user):
+        """启用 2FA 第二步：验证码通过才保存密钥、正式启用，并发 10 个
+        一次性恢复码（只显示一次，服务端只存 sha256）。"""
+        try:
+            data = self._read_json()
+        except ValueError as exc:
+            send_json(self, {"ok": False, "error": str(exc)}, status=400)
+            return
+        secret = _PENDING_TOTP.get("secret") or ""
+        if (not secret
+                or time.time() - _PENDING_TOTP.get("created", 0)
+                > _PENDING_TOTP_TTL):
+            send_json(self, {"ok": False,
+                             "error": "请先点“启用两步验证”生成密钥"},
+                      status=400)
+            return
+        if not _totp_verify(secret, data.get("code")):
+            send_json(self, {"ok": False, "error": "验证码不对"},
+                      status=401)
+            return
+        codes, stored = _new_recovery_codes()
+        with _config_lock:
+            auth = _config.get("auth")
+            if not isinstance(auth, dict) or not _valid_auth(auth):
+                send_json(self, {"ok": False, "error": "账号配置异常"},
+                          status=500)
+                return
+            auth["totp_secret"] = secret
+            auth["recovery_codes"] = stored
+        save_config()
+        _PENDING_TOTP["secret"] = ""
+        _PENDING_TOTP["created"] = 0
+        send_json(self, {"ok": True, "recovery_codes": codes})
+
+    def _do_totp_disable(self, user):
+        """关闭 2FA：须当前密码 + 一个有效验证码（或未用的恢复码）。"""
+        try:
+            data = self._read_json()
+        except ValueError as exc:
+            send_json(self, {"ok": False, "error": str(exc)}, status=400)
+            return
+        current = data.get("current_password")
+        code = data.get("code")
+        if not isinstance(current, str):
+            send_json(self, {"ok": False, "error": "参数无效"}, status=400)
+            return
+        if not verify_login(user, current):
+            send_json(self, {"ok": False, "error": "当前密码不对"},
+                      status=401)
+            return
+        auth = get_auth()
+        if not _totp_enabled(auth):
+            send_json(self, {"ok": False, "error": "两步验证未启用"},
+                      status=400)
+            return
+        if _totp_verify(auth.get("totp_secret") or "", code):
+            pass
+        elif _recovery_code_valid(code):
+            pass
+        else:
+            send_json(self, {"ok": False, "error": "验证码不对"},
+                      status=401)
+            return
+        with _config_lock:
+            auth = _config.get("auth")
+            if not isinstance(auth, dict) or not _valid_auth(auth):
+                send_json(self, {"ok": False, "error": "账号配置异常"},
+                          status=500)
+                return
+            auth["totp_secret"] = ""
+            auth["recovery_codes"] = []
+        save_config()
+        send_json(self, {"ok": True})
 
     # -- routing ---------------------------------------------------------
     def do_GET(self):
@@ -1672,6 +1925,7 @@ class Handler(BaseHTTPRequestHandler):
                 "https_port": _https_port(cfg),
                 "tls_cert": cert,
                 "tls_key": key,
+                "totp": _totp_status(),
             })
         elif path == "/api/browse":
             qs = urllib.parse.parse_qs(
@@ -1706,6 +1960,15 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/change-password":
             self._do_change_password(user)
+            return
+        if path == "/api/totp/begin":
+            self._do_totp_begin(user)
+            return
+        if path == "/api/totp/confirm":
+            self._do_totp_confirm(user)
+            return
+        if path == "/api/totp/disable":
+            self._do_totp_disable(user)
             return
         if path == "/api/rescan":
             books, error = scan_books(force=True)

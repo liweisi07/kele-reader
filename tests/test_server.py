@@ -704,7 +704,9 @@ class TestAuth(unittest.TestCase):
         # 同一密码，两次盐不同、哈希不同；不存明文。
         self.assertNotEqual(a1["salt"], a2["salt"])
         self.assertNotEqual(a1["password_hash"], a2["password_hash"])
-        self.assertNotIn("secret", json.dumps(a1))
+        self.assertNotIn("secret", json.dumps(a1["password_hash"]))
+        # 密码明文不存盘（按 JSON 字符串值查；键名 totp_secret 不算）。
+        self.assertNotIn('"secret"', json.dumps(a1))
         self.assertEqual(len(a1["password_hash"]), 64)  # sha256 hex
         self.assertEqual(len(a1["salt"]), 32)  # 16 字节 hex
         # 不是无盐 sha256（证明加了盐）。
@@ -914,6 +916,176 @@ class TestHttps(unittest.TestCase):
         self.assertIsInstance(status["enabled"], bool)
         self.assertIsInstance(status["port"], int)
         self.assertIsInstance(status["error"], str)
+
+
+class TestTotp(unittest.TestCase):
+    """两步验证 TOTP（1.0.12）：RFC 6238 向量、容差窗口、恢复码、改密码保留 2FA。"""
+
+    # RFC 6238 附录 B 的 SHA1 测试向量：密钥是 ASCII
+    # "12345678901234567890" 的 base32。
+    RFC_SECRET = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+    RFC_VECTORS = [
+        (59, "287082"),
+        (1111111109, "081804"),
+        (1111111111, "050471"),
+        (1234567890, "005924"),
+        (2000000000, "279037"),
+        # T=0（RFC 4226 HOTP 计数 0 的向量）：独立验算过，353404 那组
+        # 记忆值与两次独立 HMAC 计算（353130）不符，故不用。
+        (0, "755224"),
+    ]
+
+    def setUp(self):
+        import copy
+        self._saved_config = copy.deepcopy(appmod._config)
+        self._saved_sessions = copy.deepcopy(appmod._sessions)
+        with appmod._config_lock:
+            appmod._config.pop("auth", None)
+        with appmod._sessions_lock:
+            appmod._sessions.clear()
+
+    def tearDown(self):
+        import copy
+        with appmod._config_lock:
+            appmod._config.clear()
+            appmod._config.update(copy.deepcopy(self._saved_config))
+        with appmod._sessions_lock:
+            appmod._sessions.clear()
+            appmod._sessions.update(copy.deepcopy(self._saved_sessions))
+
+    def _seed_auth_with_totp(self, secret):
+        codes, stored = appmod._new_recovery_codes()
+        with appmod._config_lock:
+            appmod._config["auth"] = appmod._new_auth(
+                "admin", "admin", totp_secret=secret,
+                recovery_codes=stored)
+        appmod.save_config()
+        return codes
+
+    def test_rfc6238_vectors(self):
+        for when, expect in self.RFC_VECTORS:
+            self.assertEqual(
+                appmod._totp_code(self.RFC_SECRET, when), expect,
+                "T=%d" % when)
+
+    def test_verify_window(self):
+        # 当前步 ±1 步都接受，±2 步拒绝。
+        code = appmod._totp_code(self.RFC_SECRET, 1234567890)
+        self.assertTrue(appmod._totp_verify(
+            self.RFC_SECRET, code, when=1234567890))
+        self.assertTrue(appmod._totp_verify(
+            self.RFC_SECRET, code, when=1234567890 - 30))
+        self.assertTrue(appmod._totp_verify(
+            self.RFC_SECRET, code, when=1234567890 + 30))
+        self.assertFalse(appmod._totp_verify(
+            self.RFC_SECRET, code, when=1234567890 - 60))
+        self.assertFalse(appmod._totp_verify(
+            self.RFC_SECRET, code, when=1234567890 + 60))
+
+    def test_verify_rejects_bad_codes(self):
+        self.assertFalse(appmod._totp_verify(
+            self.RFC_SECRET, "000000", when=1234567890))
+        self.assertFalse(appmod._totp_verify(
+            self.RFC_SECRET, "28708", when=59))
+        self.assertFalse(appmod._totp_verify(
+            self.RFC_SECRET, "2870821", when=59))
+        self.assertFalse(appmod._totp_verify(
+            self.RFC_SECRET, "abcdef", when=59))
+        self.assertFalse(appmod._totp_verify(
+            self.RFC_SECRET, "", when=59))
+        self.assertFalse(appmod._totp_verify(
+            self.RFC_SECRET, None, when=59))
+        self.assertFalse(appmod._totp_verify("!!!not-base32!!!", "123456"))
+
+    def test_new_secret_format(self):
+        import base64 as _b64
+        s1 = appmod._new_totp_secret()
+        s2 = appmod._new_totp_secret()
+        self.assertNotEqual(s1, s2)
+        self.assertEqual(len(s1), 32)  # 160 位 base32，不带 = 填充
+        self.assertEqual(len(_b64.b32decode(s1)), 20)
+        # 小写密钥也能解（验证器 App 有时给小写）。
+        self.assertEqual(
+            appmod._totp_code(s1.lower(), 1234567890),
+            appmod._totp_code(s1, 1234567890))
+
+    def test_totp_uri(self):
+        uri = appmod._totp_uri("admin", "ABCDEFGH")
+        self.assertTrue(uri.startswith("otpauth://totp/"))
+        self.assertIn("secret=ABCDEFGH", uri)
+        self.assertIn("issuer=", uri)
+        self.assertIn("admin", uri)
+
+    def test_recovery_codes_format_and_hash(self):
+        codes, stored = appmod._new_recovery_codes()
+        self.assertEqual(len(codes), 10)
+        self.assertEqual(len(set(codes)), 10)  # 不重复
+        for code in codes:
+            self.assertRegex(code, r"^\d{4}-\d{4}$")
+        for digest in stored:
+            self.assertEqual(len(digest), 64)  # sha256 hex
+        # 存的只能是哈希：完整恢复码（带/不带横线）绝不能以明文出现。
+        # 注意：只查前 4 位没用，4 位十六进制串随机撞进 64 位哈希是常事。
+        self.assertNotIn(codes[0], json.dumps(stored))
+        self.assertNotIn(codes[0].replace("-", ""), json.dumps(stored))
+
+    def test_recovery_code_consume_once(self):
+        codes = self._seed_auth_with_totp(self.RFC_SECRET)
+        first, second = codes[0], codes[1]
+        self.assertTrue(appmod._recovery_code_valid(first))
+        self.assertTrue(appmod._consume_recovery_code(first))
+        # 用过即失效，别的码还能用。
+        self.assertFalse(appmod._recovery_code_valid(first))
+        self.assertFalse(appmod._consume_recovery_code(first))
+        self.assertTrue(appmod._recovery_code_valid(second))
+        # 带不带横线都能用；错码不行。
+        self.assertTrue(appmod._consume_recovery_code(
+            second.replace("-", "")))
+        self.assertFalse(appmod._recovery_code_valid("0000-0000"))
+        self.assertFalse(appmod._consume_recovery_code("not-a-code"))
+        # 消耗后已存盘。
+        with open(appmod.CONFIG_PATH, encoding="utf-8") as fh:
+            saved = json.load(fh)
+        self.assertEqual(len(saved["auth"]["recovery_codes"]), 8)
+
+    def test_totp_status_and_enabled(self):
+        self.assertFalse(appmod._totp_enabled())
+        self.assertEqual(appmod._totp_status(),
+                         {"enabled": False, "recovery_codes_left": 0})
+        self._seed_auth_with_totp(self.RFC_SECRET)
+        self.assertTrue(appmod._totp_enabled())
+        status = appmod._totp_status()
+        self.assertTrue(status["enabled"])
+        self.assertEqual(status["recovery_codes_left"], 10)
+
+    def test_change_password_preserves_totp(self):
+        # 改密码不影响 2FA 开关与恢复码（1.0.12 要求）。
+        self._seed_auth_with_totp(self.RFC_SECRET)
+        appmod.set_auth("admin", "newpass123")
+        self.assertTrue(appmod.verify_login("admin", "newpass123"))
+        self.assertTrue(appmod._totp_enabled())
+        self.assertEqual(appmod._totp_status()["recovery_codes_left"], 10)
+        with open(appmod.CONFIG_PATH, encoding="utf-8") as fh:
+            saved = json.load(fh)
+        self.assertEqual(saved["auth"]["totp_secret"], self.RFC_SECRET)
+        self.assertEqual(len(saved["auth"]["recovery_codes"]), 10)
+
+    def test_old_auth_without_totp_fields_gets_defaults(self):
+        # 旧版 config 的 auth 没有 2FA 字段：读入后补默认，不启用。
+        old_auth = {"username": "admin",
+                    "salt": "0" * 32,
+                    "password_hash": "1" * 64}
+        with open(appmod.CONFIG_PATH, "w", encoding="utf-8") as fh:
+            json.dump({"book_folder": FIXTURES, "auth": old_auth}, fh)
+        with appmod._config_lock:
+            appmod._config.clear()
+            appmod._config["book_folder"] = ""
+        appmod.load_config()
+        auth = appmod._config.get("auth")
+        self.assertTrue(appmod._valid_auth(auth))
+        self.assertEqual(auth.get("totp_secret"), "")
+        self.assertEqual(auth.get("recovery_codes"), [])
+        self.assertFalse(appmod._totp_enabled())
 
 
 if __name__ == "__main__":

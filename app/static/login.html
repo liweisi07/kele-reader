@@ -22,6 +22,11 @@
       <label for="login-pass">密码</label>
       <input type="password" id="login-pass" autocomplete="current-password" placeholder="密码">
     </div>
+    <div class="field hidden" id="totp-field">
+      <label for="login-code">两步验证码</label>
+      <input type="text" id="login-code" inputmode="numeric" autocomplete="one-time-code" placeholder="验证器 App 里的 6 位验证码，或恢复码">
+      <p class="muted" style="margin:6px 0 0;">已开启两步验证。验证器丢了可用恢复码登录（8 位数字，如 1234-5678）。</p>
+    </div>
     <button class="btn" id="login-btn" type="button" style="width:100%;">登录</button>
   </div>
 </main>
@@ -30,8 +35,11 @@
   'use strict';
   var userEl = document.getElementById('login-user');
   var passEl = document.getElementById('login-pass');
+  var codeEl = document.getElementById('login-code');
+  var totpField = document.getElementById('totp-field');
   var errEl = document.getElementById('login-error');
   var btn = document.getElementById('login-btn');
+  var need2fa = false;
   function nextUrl() {
     var m = /[?&]next=([^&]*)/.exec(location.search);
     var nxt = m ? decodeURIComponent(m[1]) : '/';
@@ -46,33 +54,50 @@
       errEl.classList.remove('hidden');
       return;
     }
+    if (need2fa && !codeEl.value.trim()) {
+      errEl.textContent = '请输入两步验证码';
+      errEl.classList.remove('hidden');
+      codeEl.focus();
+      return;
+    }
     btn.disabled = true;
     btn.textContent = '登录中…';
+    var body = { username: username, password: password };
+    if (need2fa) { body.code = codeEl.value.trim(); }
     fetch('/api/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username: username, password: password })
+      body: JSON.stringify(body)
     })
       .then(function (r) { return r.json().catch(function () { return { ok: false, error: '服务器返回异常' }; }); })
       .then(function (data) {
         if (data.ok) {
           location.href = nextUrl();
+        } else if (data.need_2fa) {
+          // 账号密码对了，只差验证码：露出验证码框再发一次。
+          need2fa = true;
+          totpField.classList.remove('hidden');
+          errEl.classList.add('hidden');
+          btn.disabled = false;
+          btn.textContent = '验证并登录';
+          codeEl.focus();
         } else {
           errEl.textContent = data.error || '登录失败';
           errEl.classList.remove('hidden');
           btn.disabled = false;
-          btn.textContent = '登录';
+          btn.textContent = need2fa ? '验证并登录' : '登录';
         }
       })
       .catch(function () {
         errEl.textContent = '登录失败，请检查网络';
         errEl.classList.remove('hidden');
         btn.disabled = false;
-        btn.textContent = '登录';
+        btn.textContent = need2fa ? '验证并登录' : '登录';
       });
   }
   btn.addEventListener('click', doLogin);
   passEl.addEventListener('keydown', function (e) { if (e.key === 'Enter') doLogin(); });
+  codeEl.addEventListener('keydown', function (e) { if (e.key === 'Enter') doLogin(); });
   userEl.addEventListener('keydown', function (e) { if (e.key === 'Enter') passEl.focus(); });
   userEl.focus();
 })();

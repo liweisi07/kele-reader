@@ -29,6 +29,13 @@
   var tlsCertEl = document.getElementById('tls-cert');
   var tlsKeyEl = document.getElementById('tls-key');
   var httpsStatus = document.getElementById('https-status');
+  var totpCard = document.getElementById('totp-card');
+  var totpStatus = document.getElementById('totp-status');
+  var totpEnableBox = document.getElementById('totp-enable-box');
+  var totpDisableBox = document.getElementById('totp-disable-box');
+  var totpSetupBox = document.getElementById('totp-setup-box');
+  var totpRecoveryBox = document.getElementById('totp-recovery-box');
+  var totpOpStatus = document.getElementById('totp-op-status');
   var continueStrip = document.getElementById('continue-strip');
   var historySection = document.getElementById('history-section');
   var historyList = document.getElementById('history-list');
@@ -128,6 +135,22 @@
       : ('未启用：' + (h.error || ''));
   }
 
+  function renderTotpStatus(t) {
+    if (!t) { totpStatus.textContent = ''; return; }
+    if (t.enabled) {
+      totpStatus.textContent = '已启用：登录时要输验证器 App 里的 6 位验证码（还剩 '
+        + (t.recovery_codes_left || 0) + ' 个恢复码）。';
+      totpEnableBox.classList.add('hidden');
+      totpDisableBox.classList.remove('hidden');
+    } else {
+      totpStatus.textContent = '未启用：登录只用账号密码。';
+      totpEnableBox.classList.remove('hidden');
+      totpDisableBox.classList.add('hidden');
+    }
+    totpSetupBox.classList.add('hidden');
+    totpRecoveryBox.classList.add('hidden');
+  }
+
   function loadSettings() {
     return apiFetch('/api/settings')
       .then(function (r) { return r.json().catch(function () { return {}; }); })
@@ -138,6 +161,7 @@
         if (data.tls_cert != null) { tlsCertEl.value = data.tls_cert; }
         if (data.tls_key != null) { tlsKeyEl.value = data.tls_key; }
         renderHttpsStatus(data.https);
+        renderTotpStatus(data.totp);
         if (!folder || data.error || data.readable === false) {
           setupCard.classList.remove('hidden');
           if (data.error) { setupStatus.textContent = data.error; }
@@ -566,6 +590,91 @@
       });
   });
 
+  // 两步验证：启用（生成密钥→输验证码确认，恢复码只显示一次）、关闭。
+  document.getElementById('totp-begin-btn').addEventListener('click', function () {
+    totpOpStatus.textContent = '生成密钥中…';
+    apiFetch('/api/totp/begin', { method: 'POST' })
+      .then(function (r) { return r.json().catch(function () { return { ok: false, error: '服务器返回异常' }; }); })
+      .then(function (data) {
+        if (data.ok) {
+          document.getElementById('totp-secret').textContent = data.secret;
+          document.getElementById('totp-uri').textContent = data.otpauth_url;
+          totpSetupBox.classList.remove('hidden');
+          totpRecoveryBox.classList.add('hidden');
+          totpOpStatus.textContent = '已生成密钥，10 分钟内有效：先在验证器 App 里加上，再输验证码确认。';
+          document.getElementById('totp-confirm-code').focus();
+        } else {
+          totpOpStatus.textContent = data.error || '生成失败';
+        }
+      })
+      .catch(function (e) {
+        if (e && e.unauthorized) return;
+        totpOpStatus.textContent = '生成失败，请检查网络';
+      });
+  });
+
+  document.getElementById('totp-confirm-btn').addEventListener('click', function () {
+    var code = document.getElementById('totp-confirm-code').value.trim();
+    if (!code) { totpOpStatus.textContent = '请先输入验证器 App 里的 6 位验证码'; return; }
+    totpOpStatus.textContent = '确认中…';
+    apiFetch('/api/totp/confirm', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: code })
+    })
+      .then(function (r) { return r.json().catch(function () { return { ok: false, error: '服务器返回异常' }; }); })
+      .then(function (data) {
+        if (data.ok) {
+          document.getElementById('totp-recovery-codes').textContent =
+            (data.recovery_codes || []).join('　');
+          totpRecoveryBox.classList.remove('hidden');
+          totpSetupBox.classList.add('hidden');
+          document.getElementById('totp-confirm-code').value = '';
+          // 别调 loadSettings()：它会把恢复码区重新藏起来。
+          totpStatus.textContent = '已启用：登录时要输验证器 App 里的 6 位验证码（还剩 10 个恢复码）。';
+          totpEnableBox.classList.add('hidden');
+          totpDisableBox.classList.remove('hidden');
+          totpOpStatus.textContent = '两步验证已启用。上面是恢复码，只显示一次，抄好再离开。';
+          showToast('两步验证已启用');
+        } else {
+          totpOpStatus.textContent = data.error || '确认失败';
+        }
+      })
+      .catch(function (e) {
+        if (e && e.unauthorized) return;
+        totpOpStatus.textContent = '确认失败，请检查网络';
+      });
+  });
+
+  document.getElementById('totp-disable-btn').addEventListener('click', function () {
+    var cur = document.getElementById('totp-disable-pass').value;
+    var code = document.getElementById('totp-disable-code').value.trim();
+    if (!cur) { totpOpStatus.textContent = '请先输入当前密码'; return; }
+    if (!code) { totpOpStatus.textContent = '请输入验证码（或恢复码）'; return; }
+    totpOpStatus.textContent = '关闭中…';
+    apiFetch('/api/totp/disable', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ current_password: cur, code: code })
+    })
+      .then(function (r) { return r.json().catch(function () { return { ok: false, error: '服务器返回异常' }; }); })
+      .then(function (data) {
+        if (data.ok) {
+          document.getElementById('totp-disable-pass').value = '';
+          document.getElementById('totp-disable-code').value = '';
+          totpOpStatus.textContent = '两步验证已关闭，登录只用账号密码。';
+          showToast('两步验证已关闭');
+          loadSettings();
+        } else {
+          totpOpStatus.textContent = data.error || '关闭失败';
+        }
+      })
+      .catch(function (e) {
+        if (e && e.unauthorized) return;
+        totpOpStatus.textContent = '关闭失败，请检查网络';
+      });
+  });
+
   document.getElementById('logout-btn').addEventListener('click', function () {
     fetch('/api/logout', { method: 'POST' })
       .catch(function () {})
@@ -577,6 +686,7 @@
     setupCard.classList.remove('hidden');
     accountCard.classList.remove('hidden');
     httpsCard.classList.remove('hidden');
+    totpCard.classList.remove('hidden');
     setupCard.scrollIntoView({ behavior: 'smooth', block: 'center' });
     folderInput.focus();
   });
@@ -613,12 +723,13 @@
     });
   }
 
-  // 设置页“返回书架”：收起三张设置卡，回到顶部。
+  // 设置页“返回书架”：收起四张设置卡，回到顶部。
   document.querySelectorAll('.back-home-btn').forEach(function (btn) {
     btn.addEventListener('click', function () {
       setupCard.classList.add('hidden');
       accountCard.classList.add('hidden');
       httpsCard.classList.add('hidden');
+      totpCard.classList.add('hidden');
       window.scrollTo({ top: 0, behavior: 'smooth' });
     });
   });
