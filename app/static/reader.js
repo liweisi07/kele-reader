@@ -18,6 +18,10 @@
   var errorBox = document.getElementById('error-box');
   var loadingEl = document.getElementById('loading');
   var posLabel = document.getElementById('pos-label');
+  var posJump = document.getElementById('pos-jump');
+  var pageInput = document.getElementById('page-input');
+  var pageTotalEl = document.getElementById('page-total');
+  var posChapterEl = document.getElementById('pos-chapter');
   var prevBtn = document.getElementById('prev-btn');
   var nextBtn = document.getElementById('next-btn');
   var prevChapterBtn = document.getElementById('prev-chapter-btn');
@@ -44,6 +48,65 @@
     loadingEl.classList.add('hidden');
   }
   function setPos(text) { posLabel.textContent = text; }
+
+  /* ---------- 底部页码可输入跳转（1.0.14） ---------- */
+  // PDF / TXT / 图片漫画有页码概念：页码框平时显示当前页，输页码回车
+  // 或失焦就跳过去；越界夹到 1..总页数；非数字忽略、恢复当前页。
+  // EPUB / AZW3 是连续滚动、没有页码概念，仍用原来的“已读 N%”显示。
+  function currentPageNum() {
+    if (!book) return 1;
+    var fmt = (book.format || '').toLowerCase();
+    if (fmt === 'pdf') return pdfCurrent;
+    if (fmt === 'txt') return txtCurrent + 1;
+    if (fmt === 'img') return imgCurrent;
+    return 1;
+  }
+  function currentPageTotal() {
+    if (!book) return 0;
+    var fmt = (book.format || '').toLowerCase();
+    if (fmt === 'pdf') return pdfTotal;
+    if (fmt === 'txt') return txtPages.length;
+    if (fmt === 'img') return imgTotal;
+    return 0;
+  }
+  // 输入框里的数字跟着当前页走；正在输入时别抢（否则刚输一半就被改掉）。
+  function syncPageInput() {
+    if (!pageInput) return;
+    if (document.activeElement === pageInput) return;
+    pageInput.value = String(currentPageNum());
+  }
+  function updatePageJump(cur, total, chapter) {
+    if (!posJump || !pageInput || !pageTotalEl) return;
+    if (!total || total <= 0) {
+      posJump.classList.add('hidden');
+      posLabel.classList.remove('hidden');
+      return;
+    }
+    posLabel.classList.add('hidden');
+    posJump.classList.remove('hidden');
+    pageTotalEl.textContent = String(total);
+    if (posChapterEl) {
+      if (chapter) { posChapterEl.textContent = chapter; posChapterEl.classList.remove('hidden'); }
+      else posChapterEl.classList.add('hidden');
+    }
+    syncPageInput();
+  }
+  function jumpToPage(num) {
+    if (!book) return;
+    var total = currentPageTotal() || 1;
+    num = Math.max(1, Math.min(total, num));
+    var fmt = (book.format || '').toLowerCase();
+    if (fmt === 'pdf') { pdfCurrent = num; scrollToPdfPage(num, true); updatePdfPos(); scheduleSave(num, pdfTotal); }
+    else if (fmt === 'txt') { showTxtPage(num - 1); }
+    else if (fmt === 'img') { showImgPage(num); }
+  }
+  function commitPageJump() {
+    if (!pageInput) return;
+    var n = parseInt((pageInput.value || '').trim(), 10);
+    if (isNaN(n)) { syncPageInput(); return; } // 非数字：忽略，恢复当前页
+    jumpToPage(n);
+    syncPageInput();
+  }
   function setTitle(t) {
     titleEl.textContent = t;
     document.title = t + ' — 可乐阅读';
@@ -296,7 +359,7 @@
   }
 
   function updatePdfPos() {
-    setPos('第 ' + pdfCurrent + ' / ' + pdfTotal + ' 页');
+    updatePageJump(pdfCurrent, pdfTotal, '');
   }
 
   function scrollToPdfPage(num, smooth) {
@@ -669,9 +732,7 @@
     var chTitle = chIdx >= 0 ? txtChapters[chIdx].title : '';
     // 章标题太长只取前 12 字，避免把页码挤掉
     if (chTitle.length > 12) chTitle = chTitle.slice(0, 12) + '…';
-    setPos(chTitle
-      ? (chTitle + ' · 第 ' + (idx + 1) + ' / ' + txtPages.length + ' 页')
-      : ('第 ' + (idx + 1) + ' / ' + txtPages.length + ' 页'));
+    updatePageJump(idx + 1, txtPages.length, chTitle);
     viewer.scrollTop = 0;
     highlightToc();
     if (save !== false) scheduleSave(txtPages[idx].start, txtTotalChars);
@@ -711,7 +772,7 @@
     img.src = '/api/imgbook/' + encodeURIComponent(bookId) + '/page/' + (num - 1);
     img.alt = '第 ' + num + ' 页';
     document.getElementById('img-slider').value = num;
-    setPos('第 ' + num + ' / ' + imgTotal + ' 页');
+    updatePageJump(num, imgTotal, '');
     viewer.scrollTop = 0;
     // 预载下一页，翻页不卡顿。
     if (num < imgTotal) {
@@ -722,19 +783,47 @@
   }
 
   // 左右滑动翻页（只在图片书上生效；其它格式不碰触摸事件）。
-  var imgTouchX = null;
+  // 误翻页的三处旧毛病（1.0.14 修）：
+  // 1) 只看横向位移：漫画长图竖着滑时拇指一斜就翻页。现要求横向
+  //    位移占优（|dx| > |dy|）且 |dx| >= 50 才翻，竖向占优视为滚动。
+  // 2) 滑块拖动、按钮点按的触摸也进了翻页判断：触点落在 input /
+  //    button / 滑块区上直接不记起点；多指触摸（捏合缩放）取消本次手势。
+  // 3) 滑动结束手指落在底部工具栏上，浏览器合成的 click 会再翻一页
+  //    （先跳过去又跳回来）：滑动翻页后 300ms 内忽略工具栏按钮点击。
+  var imgTouchX = null, imgTouchY = null, imgTouchMaxDy = 0, imgTouchMulti = false;
+  var imgSwipeAt = 0; // 上次滑动翻页的时间戳（毫秒）
+  function imgTouchReset() {
+    imgTouchX = null; imgTouchY = null; imgTouchMaxDy = 0; imgTouchMulti = false;
+  }
   viewer.addEventListener('touchstart', function (e) {
     if (!book || (book.format || '').toLowerCase() !== 'img') return;
-    if (e.touches.length === 1) imgTouchX = e.touches[0].clientX;
+    if (e.target && e.target.closest && e.target.closest('input,button,.page-slider')) return;
+    if (e.touches.length !== 1) { imgTouchReset(); imgTouchMulti = true; return; }
+    imgTouchMulti = false;
+    imgTouchX = e.touches[0].clientX;
+    imgTouchY = e.touches[0].clientY;
+    imgTouchMaxDy = 0;
+  }, { passive: true });
+  viewer.addEventListener('touchmove', function (e) {
+    if (imgTouchX === null || imgTouchY === null) return;
+    if (e.touches.length !== 1) { imgTouchMulti = true; return; }
+    var dy = Math.abs(e.touches[0].clientY - imgTouchY);
+    if (dy > imgTouchMaxDy) imgTouchMaxDy = dy;
   }, { passive: true });
   viewer.addEventListener('touchend', function (e) {
     if (imgTouchX === null) return;
-    var dx = e.changedTouches[0].clientX - imgTouchX;
-    imgTouchX = null;
+    var startX = imgTouchX, maxDy = imgTouchMaxDy, multi = imgTouchMulti;
+    imgTouchReset();
+    if (multi) return;
+    if (!e.changedTouches || !e.changedTouches.length) return;
+    var dx = e.changedTouches[0].clientX - startX;
     if (Math.abs(dx) < 50) return;
+    if (Math.abs(dx) <= maxDy) return; // 竖向位移占优：是在滚动看长图
+    imgSwipeAt = Date.now();
     if (dx < 0) showImgPage(imgCurrent + 1);
     else showImgPage(imgCurrent - 1);
   }, { passive: true });
+  viewer.addEventListener('touchcancel', function () { imgTouchReset(); }, { passive: true });
 
   /* ================= AZW3 ================= */
   var azw3Frame = null;
@@ -824,7 +913,7 @@
     if (fmt === 'pdf') { pdfCurrent = Math.max(1, pdfCurrent - 1); scrollToPdfPage(pdfCurrent, true); updatePdfPos(); scheduleSave(pdfCurrent, pdfTotal); }
     else if (fmt === 'epub') { epubScrollBy(-0.9); }
     else if (fmt === 'txt') { showTxtPage(txtCurrent - 1); }
-    else if (fmt === 'img') { showImgPage(imgCurrent - 1); }
+    else if (fmt === 'img') { if (Date.now() - imgSwipeAt < 300) return; showImgPage(imgCurrent - 1); }
     else if (fmt === 'azw3' || fmt === 'mobi') { azw3ScrollBy(-0.9); }
   });
 
@@ -834,7 +923,7 @@
     if (fmt === 'pdf') { pdfCurrent = Math.min(pdfTotal, pdfCurrent + 1); scrollToPdfPage(pdfCurrent, true); updatePdfPos(); scheduleSave(pdfCurrent, pdfTotal); }
     else if (fmt === 'epub') { epubScrollBy(0.9); }
     else if (fmt === 'txt') { showTxtPage(txtCurrent + 1); }
-    else if (fmt === 'img') { showImgPage(imgCurrent + 1); }
+    else if (fmt === 'img') { if (Date.now() - imgSwipeAt < 300) return; showImgPage(imgCurrent + 1); }
     else if (fmt === 'azw3' || fmt === 'mobi') { azw3ScrollBy(0.9); }
   });
 
@@ -892,4 +981,13 @@
   document.getElementById('img-slider').addEventListener('input', function (e) {
     showImgPage(parseInt(e.target.value, 10));
   });
+
+  // 页码输入跳转：回车即跳并收起键盘；只改了值就离开也跳（change）。
+  if (pageInput) {
+    pageInput.addEventListener('focus', function () { pageInput.select(); });
+    pageInput.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') { commitPageJump(); pageInput.blur(); }
+    });
+    pageInput.addEventListener('change', function () { commitPageJump(); });
+  }
 })();

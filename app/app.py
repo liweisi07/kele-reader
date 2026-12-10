@@ -59,7 +59,7 @@ STATIC_DIR = os.path.join(APP_DIR, "static")
 sys.path.insert(0, VENDOR_DIR)
 sys.path.insert(0, APP_DIR)
 
-VERSION = "1.0.13"
+VERSION = "1.0.14"
 APPNAME = "kele-reader"
 DEFAULT_PORT = 18090
 DEFAULT_HTTPS_PORT = 18093
@@ -2020,11 +2020,20 @@ class Handler(BaseHTTPRequestHandler):
             send_json(self, {"ok": True})
         elif path == "/api/settings":
             data = self._read_json()
-            folder = (data.get("book_folder") or "").strip()
-            canonical, verr = validate_book_folder(folder)
-            if verr:
-                send_json(self, {"ok": False, "error": verr}, status=400)
-                return
+            # 1.0.14：book_folder 只在请求里出现时才改。HTTPS 卡片现在
+            # 有自己的保存按钮，只发 https 字段；以前这里无条件拿
+            # data.get("book_folder") or "" 去覆盖，缺字段会把已设好
+            # 的书库路径清空（用户 2026-12-10 实测踩中：只改 HTTPS
+            # 路径没点书库保存，重启后路径回到默认）。
+            if "book_folder" in data:
+                folder = (data.get("book_folder") or "").strip()
+                canonical, verr = validate_book_folder(folder)
+                if verr:
+                    send_json(self, {"ok": False, "error": verr},
+                              status=400)
+                    return
+            else:
+                canonical = get_config_copy().get("book_folder") or ""
             # HTTPS 字段：请求里没出现的不动；出现空值用默认。
             # 先全部校验通过再一起保存，任一字段不过整单不保存。
             https_values = {}

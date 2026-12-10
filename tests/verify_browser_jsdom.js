@@ -483,6 +483,29 @@ async function main() {
       check('picker: panel closes after select',
         doc.getElementById('folder-picker').classList.contains('hidden'));
       check('shelf: no page JS errors (after picker)', errors.length === 0, errors.slice(0, 2).join(' | '));
+      // ---- 1.0.14: HTTPS card has its own save button ----------------
+      // 以前 HTTPS 字段只能跟着书库文件夹共用上方“保存”按钮一起保存，
+      // 只改 HTTPS 框、没点书库保存，重启后路径回到默认。现在点
+      // HTTPS 卡片自己的按钮就保存，且只发 HTTPS 字段、书库路径不动
+      // （上面 picker 刚把 folder-input 改成 …/漫画、还没保存，正好
+      // 验证这一点）。证书框留空走默认路径，免得不存在的文件挡保存。
+      doc.getElementById('settings-link').click();
+      const httpsBtn = doc.getElementById('save-https-btn');
+      check('https: own save button present', !!httpsBtn);
+      check('https: card shown after 设置',
+        !doc.getElementById('https-card').classList.contains('hidden'));
+      doc.getElementById('https-port').value = '18093';
+      doc.getElementById('tls-cert').value = '';
+      doc.getElementById('tls-key').value = '';
+      httpsBtn.click();
+      const httpsSaved = await waitFor(() => doc.getElementById('https-status').textContent.includes('已保存'), 10000, 'https save');
+      check('https: save button saves + shows 已保存', httpsSaved, `(${doc.getElementById('https-status').textContent})`);
+      const afterHttps = await getJson('/api/settings');
+      check('https: https-only save keeps book_folder', afterHttps.book_folder === BOOK_FOLDER, `(${afterHttps.book_folder})`);
+      check('https: folder input still shows unsaved picker choice',
+        doc.getElementById('folder-input').value.endsWith('/漫画'),
+        `(${doc.getElementById('folder-input').value})`);
+      check('shelf: no page JS errors (after https save)', errors.length === 0, errors.slice(0, 2).join(' | '));
       dom.window.close();
     }
 

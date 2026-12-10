@@ -214,6 +214,14 @@ img { display: block; max-width: 100%; }
 .toolbar .page-nav .tb-btn { flex: 0 0 auto; min-width: 40px; padding: 6px 2px; }
 .toolbar .page-nav #prev-btn { order: 1; min-width: 60px; font-size: 14px; }
 .toolbar .page-nav #pos-label { order: 2; flex-grow: 1; flex-shrink: 1; flex-basis: 0%; min-width: 0; }
+/* 页码可输入跳转（1.0.14）：平时显示当前页，输页码回车或失焦即跳。
+   章名（TXT）可缩略，输入框本身不参与压缩，360px 窄屏也放得下。 */
+.toolbar .page-nav #pos-jump { order: 2; flex-grow: 1; flex-shrink: 1; flex-basis: 0%; min-width: 0; }
+.toolbar .pos-jump { display: flex; align-items: center; justify-content: center; gap: 2px; font-size: 13px; color: #d7dce6; white-space: nowrap; overflow: hidden; }
+.toolbar .pos-jump .pos-chapter { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; text-align: right; }
+.toolbar .pos-jump-label { flex: 0 0 auto; display: flex; align-items: center; gap: 2px; }
+.toolbar .pos-jump input { flex: 0 0 auto; width: 4.5ch; min-height: 30px; padding: 2px; text-align: center; font-size: 14px; color: #fff; background: rgba(255,255,255,.12); border: 1px solid rgba(255,255,255,.25); border-radius: 6px; }
+.toolbar .pos-jump input:focus { outline: none; border-color: #fff; background: rgba(255,255,255,.2); }
 .toolbar .page-nav #toc-btn,
 .toolbar .page-nav #font-minus,
 .toolbar .page-nav #font-plus,

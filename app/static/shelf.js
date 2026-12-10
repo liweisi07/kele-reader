@@ -560,6 +560,37 @@
       });
   });
 
+  // HTTPS 设置单独保存（1.0.14）：以前 HTTPS 字段只能跟着书库
+  // 文件夹共用最上方那个“保存”按钮一起保存，用户只改 HTTPS
+  // 框、没点书库保存，重启后路径就回到默认。后端也已改成局部
+  // 更新：请求里不带 book_folder 时书库路径不动，所以这里只发
+  // 三个 HTTPS 字段，不会动书库。
+  document.getElementById('save-https-btn').addEventListener('click', function () {
+    httpsStatus.textContent = '保存中…';
+    apiFetch('/api/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ https_port: httpsPortEl.value.trim(),
+                             tls_cert: tlsCertEl.value.trim(),
+                             tls_key: tlsKeyEl.value.trim() })
+    })
+      .then(function (r) { return r.json().catch(function () { return { ok: false, error: '服务器返回异常' }; }); })
+      .then(function (data) {
+        if (data.ok) {
+          renderHttpsStatus(data.https);
+          httpsStatus.textContent = '已保存，重启应用后生效。'
+            + (httpsStatus.textContent ? '（' + httpsStatus.textContent + '）' : '');
+          showToast('HTTPS 设置已保存');
+        } else {
+          httpsStatus.textContent = data.error || '保存失败';
+        }
+      })
+      .catch(function (e) {
+        if (e && e.unauthorized) return;
+        httpsStatus.textContent = '保存失败，请检查网络';
+      });
+  });
+
   // 修改账号密码：只改 auth 段，书库与进度不动；改完立即生效。
   document.getElementById('save-account-btn').addEventListener('click', function () {
     var cur = curPassEl.value;

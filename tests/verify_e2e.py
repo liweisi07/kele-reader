@@ -267,6 +267,11 @@ def run_checks(proc):
           and b"prev-chapter-btn" in data
           and b"next-chapter-btn" in data
           and b"chapter-label" in data, "(%d)" % status)
+    # 1.0.14: reader has page-number jump input (PDF/TXT/img)
+    check("GET /read has page jump input", status == 200
+          and b"id=\"page-input\"" in data
+          and b"id=\"pos-jump\"" in data
+          and b"inputmode=\"numeric\"" in data, "(%d)" % status)
     status, _h, data = http("/api/version")
     # 版本号从仓库 manifest 读，不写死，否则每次升版都要改测试。
     expected_version = ""
@@ -487,6 +492,39 @@ def run_checks_after_restart(proc, big_pdf, epub, txt, azw3, mobi):
     status, _h, data = http_json("/api/settings")
     check("bad settings did not overwrite folder",
           data.get("book_folder") == BOOK_FOLDER)
+    # 1.0.14：只发 HTTPS 字段不清空书库；只发书库字段不动 HTTPS。
+    # （用户实测：只改 HTTPS 路径没点书库保存，重启后路径回到默认，
+    # 根因是旧版无条件拿缺字段的 book_folder="" 去覆盖。）
+    status, _h, data = http_json("/api/settings")
+    https_before = (data.get("https_port"), data.get("tls_cert"),
+                    data.get("tls_key"))
+    status, _h, data = http_json(
+        "/api/settings", method="POST",
+        body={"https_port": 18093})
+    check("POST settings https-only -> 200",
+          status == 200 and data.get("ok") is True,
+          "(%d %s)" % (status, data))
+    status, _h, data = http_json("/api/settings")
+    check("https-only save keeps book_folder",
+          data.get("book_folder") == BOOK_FOLDER,
+          "(%s)" % data.get("book_folder"))
+    check("https-only save keeps https values",
+          (data.get("https_port"), data.get("tls_cert"),
+           data.get("tls_key")) == https_before,
+          "(%s vs %s)" % ((data.get("https_port"), data.get("tls_cert"),
+                            data.get("tls_key")), https_before))
+    status, _h, data = http_json(
+        "/api/settings", method="POST",
+        body={"book_folder": BOOK_FOLDER})
+    check("POST settings folder-only -> 200",
+          status == 200 and data.get("ok") is True,
+          "(%d %s)" % (status, data))
+    status, _h, data = http_json("/api/settings")
+    check("folder-only save keeps https values",
+          (data.get("https_port"), data.get("tls_cert"),
+           data.get("tls_key")) == https_before,
+          "(%s vs %s)" % ((data.get("https_port"), data.get("tls_cert"),
+                            data.get("tls_key")), https_before))
     status, _h, data = http_json("/api/rescan", method="POST")
     check("POST /api/rescan -> 9 books",
           status == 200 and data.get("count") == 9, "(%s)" % data)
