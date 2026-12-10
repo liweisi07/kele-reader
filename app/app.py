@@ -38,6 +38,7 @@ import posixpath
 import re
 import secrets
 import shutil
+import ssl
 import sys
 import threading
 import time
@@ -54,9 +55,10 @@ STATIC_DIR = os.path.join(APP_DIR, "static")
 sys.path.insert(0, VENDOR_DIR)
 sys.path.insert(0, APP_DIR)
 
-VERSION = "1.0.10"
+VERSION = "1.0.11"
 APPNAME = "kele-reader"
 DEFAULT_PORT = 18090
+DEFAULT_HTTPS_PORT = 18093
 SESSION_COOKIE = "kele_session"
 SESSION_TTL = 30 * 24 * 3600  # 会话有效期 30 天
 DEFAULT_USERNAME = "admin"
@@ -94,6 +96,9 @@ DATA_DIR = resolve_data_dir()
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 PROGRESS_PATH = os.path.join(DATA_DIR, "progress.json")
 SESSIONS_PATH = os.path.join(DATA_DIR, "sessions.json")
+# HTTPS 默认证书位置：应用数据目录下的 tls/cert.pem 与 tls/key.pem。
+DEFAULT_TLS_CERT = os.path.join(DATA_DIR, "tls", "cert.pem")
+DEFAULT_TLS_KEY = os.path.join(DATA_DIR, "tls", "key.pem")
 COVERS_DIR = os.path.join(DATA_DIR, "covers")
 AZW3_DIR = os.path.join(DATA_DIR, "azw3")
 EPUB_DIR = os.path.join(DATA_DIR, "epub")
@@ -118,7 +123,10 @@ def resolve_port():
 # --------------------------------------------------------------------------
 
 _config_lock = threading.Lock()
-_config = {"book_folder": ""}
+_config = {"book_folder": "",
+           "https_port": DEFAULT_HTTPS_PORT,
+           "tls_cert": DEFAULT_TLS_CERT,
+           "tls_key": DEFAULT_TLS_KEY}
 
 _progress_lock = threading.Lock()
 _progress = {"books": {}}
@@ -142,6 +150,19 @@ def load_config():
             if isinstance(data.get("book_folder"), str):
                 with _config_lock:
                     _config["book_folder"] = data["book_folder"].strip()
+            port = data.get("https_port")
+            if isinstance(port, str):
+                try:
+                    port = int(port.strip())
+                except ValueError:
+                    port = None
+            if isinstance(port, int) and 1 <= port <= 65535:
+                with _config_lock:
+                    _config["https_port"] = port
+            for key in ("tls_cert", "tls_key"):
+                if isinstance(data.get(key), str) and data[key].strip():
+                    with _config_lock:
+                        _config[key] = data[key].strip()
             if _valid_auth(data.get("auth")):
                 with _config_lock:
                     _config["auth"] = data["auth"]
@@ -172,6 +193,105 @@ def save_config():
 def get_config_copy():
     with _config_lock:
         return dict(_config)
+
+
+# --------------------------------------------------------------------------
+# HTTPS 监听口（1.0.11）：局域网继续走 HTTP，远程走新增的 HTTPS 口。
+# 证书默认放数据目录 tls/cert.pem + tls/key.pem；启动时两个文件都
+# 存在且能正常加载才起 HTTPS，否则只起 HTTP，绝不因此崩掉。
+# --------------------------------------------------------------------------
+
+def _https_port(cfg):
+    port = cfg.get("https_port")
+    if isinstance(port, str):
+        try:
+            port = int(port.strip())
+        except ValueError:
+            port = None
+    if isinstance(port, int) and 1 <= port <= 65535:
+        return port
+    return DEFAULT_HTTPS_PORT
+
+
+def _tls_paths(cfg):
+    def _one(value, default):
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        return default
+    return (_one(cfg.get("tls_cert"), DEFAULT_TLS_CERT),
+            _one(cfg.get("tls_key"), DEFAULT_TLS_KEY))
+
+
+def validate_tls_path(path):
+    """证书/密钥路径宽松校验：须是绝对路径，在 /vol* 卷下或应用数据
+    目录下、且文件存在。空表示用默认。返回 (canonical, error)。"""
+    path = path.strip() if isinstance(path, str) else ""
+    if not path:
+        return "", ""
+    if not os.path.isabs(path):
+        return "", "证书路径须是绝对路径"
+    real = os.path.realpath(path)
+    data_real = os.path.realpath(DATA_DIR)
+    under_vol = re.match(r"^/vol\d+(/|$)", real) is not None
+    under_data = real == data_real or real.startswith(data_real + os.sep)
+    if not (under_vol or under_data):
+        return "", "证书须放在 NAS 存储卷（/vol*）或应用数据目录下"
+    if not os.path.isfile(real):
+        return "", "证书文件不存在：%s" % path
+    return real, ""
+
+
+def load_tls_context(cfg=None, http_port=None):
+    """加载 TLS 证书；成功返回 (context, "")，失败返回 (None, 中文原因)。"""
+    cfg = cfg if cfg is not None else get_config_copy()
+    if http_port is None:
+        http_port = resolve_port()
+    if _https_port(cfg) == http_port:
+        return None, "HTTPS 端口不能与 HTTP 端口相同"
+    cert, key = _tls_paths(cfg)
+    if not os.path.isfile(cert):
+        return None, "证书文件不存在：%s" % cert
+    if not os.path.isfile(key):
+        return None, "密钥文件不存在：%s" % key
+    try:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(cert, key)
+    except (ssl.SSLError, OSError, ValueError) as exc:
+        return None, "证书加载失败：%s" % exc
+    return ctx, ""
+
+
+def https_status(cfg=None):
+    """GET /api/settings 里的 https 状态。"""
+    cfg = cfg if cfg is not None else get_config_copy()
+    ctx, error = load_tls_context(cfg)
+    return {"enabled": ctx is not None,
+            "port": _https_port(cfg),
+            "error": error}
+
+
+def start_https_server(http_port):
+    """尝试在 HTTPS 口上再起一个监听服务（与 HTTP 共用 Handler）；
+    成功返回 server，失败只记日志、返回 None，绝不影响 HTTP 服务。"""
+    cfg = get_config_copy()
+    port = _https_port(cfg)
+    ctx, error = load_tls_context(cfg, http_port)
+    if ctx is None:
+        print("kele-reader %s: HTTPS 未启用：%s" % (VERSION, error),
+              flush=True)
+        return None
+    try:
+        server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    except OSError as exc:
+        print("kele-reader %s: HTTPS 监听失败：%s" % (VERSION, exc),
+              flush=True)
+        return None
+    server.daemon_threads = True
+    server.socket = ctx.wrap_socket(server.socket, server_side=True)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    print("kele-reader %s https listening on 0.0.0.0:%d"
+          % (VERSION, port), flush=True)
+    return server
 
 
 def load_progress():
@@ -1542,10 +1662,16 @@ class Handler(BaseHTTPRequestHandler):
             send_json(self, {"progress": get_progress_copy()["books"]})
         elif path == "/api/settings":
             readable, error = folder_status()
+            cfg = get_config_copy()
+            cert, key = _tls_paths(cfg)
             send_json(self, {
-                "book_folder": get_config_copy().get("book_folder") or "",
+                "book_folder": cfg.get("book_folder") or "",
                 "readable": readable,
                 "error": error,
+                "https": https_status(cfg),
+                "https_port": _https_port(cfg),
+                "tls_cert": cert,
+                "tls_key": key,
             })
         elif path == "/api/browse":
             qs = urllib.parse.parse_qs(
@@ -1609,14 +1735,65 @@ class Handler(BaseHTTPRequestHandler):
             if verr:
                 send_json(self, {"ok": False, "error": verr}, status=400)
                 return
+            # HTTPS 字段：请求里没出现的不动；出现空值用默认。
+            # 先全部校验通过再一起保存，任一字段不过整单不保存。
+            https_values = {}
+            if "https_port" in data:
+                raw = data.get("https_port")
+                if raw is None or (isinstance(raw, str)
+                                   and not raw.strip()):
+                    https_values["https_port"] = DEFAULT_HTTPS_PORT
+                else:
+                    if isinstance(raw, bool):
+                        https_port = None
+                    else:
+                        try:
+                            https_port = int(raw)
+                        except (TypeError, ValueError):
+                            https_port = None
+                    if (not isinstance(https_port, int)
+                            or not 1 <= https_port <= 65535):
+                        send_json(self, {"ok": False,
+                                         "error": "HTTPS 端口无效"},
+                                  status=400)
+                        return
+                    https_values["https_port"] = https_port
+            for key, default in (("tls_cert", DEFAULT_TLS_CERT),
+                                 ("tls_key", DEFAULT_TLS_KEY)):
+                if key in data:
+                    raw = data.get(key)
+                    if raw is None or (isinstance(raw, str)
+                                       and not raw.strip()):
+                        https_values[key] = default
+                    elif not isinstance(raw, str):
+                        send_json(self, {"ok": False,
+                                         "error": "证书路径无效"},
+                                  status=400)
+                        return
+                    else:
+                        canonical_path, verr = validate_tls_path(raw)
+                        if verr:
+                            send_json(self, {"ok": False, "error": verr},
+                                      status=400)
+                            return
+                        https_values[key] = canonical_path
+            effective_port = https_values.get(
+                "https_port", _https_port(get_config_copy()))
+            if effective_port == resolve_port():
+                send_json(self, {"ok": False,
+                                 "error": "HTTPS 端口不能与 HTTP 端口相同"},
+                          status=400)
+                return
             with _config_lock:
                 _config["book_folder"] = canonical
+                _config.update(https_values)
             save_config()
             books, error = scan_books(force=True)
             readable, status_error = folder_status()
             send_json(self, {"ok": True, "readable": readable,
                              "error": status_error or error,
-                             "count": len(books)})
+                             "count": len(books),
+                             "https": https_status()})
         elif path.startswith("/api/cover/"):
             book_id = path[len("/api/cover/"):]
             self._upload_cover(book_id)
@@ -1826,6 +2003,7 @@ def main():
     print("kele-reader %s listening on 0.0.0.0:%d data=%s books=%s"
           % (VERSION, port, DATA_DIR,
              cfg.get("book_folder") or "(未设置)"), flush=True)
+    start_https_server(port)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

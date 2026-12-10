@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 import signal
+import ssl
 import subprocess
 import sys
 import time
@@ -21,7 +22,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FIXTURES = os.path.join(ROOT, "tests", "fixtures", "books")
 PORT = 18099
 BASE = "http://127.0.0.1:%d" % PORT
+HTTPS_PORT = 18093
+HTTPS_BASE = "https://127.0.0.1:%d" % HTTPS_PORT
 DATA_DIR = "/tmp/kele-e2e-data"
+UNVERIFIED = ssl._create_unverified_context()  # 自签测试证书用
 
 # Path validation (1.0.7) only accepts /vol<N> folders, so stage the
 # fixtures under a fake volume (same approach as test_server.py).
@@ -69,15 +73,21 @@ def check(label, ok, detail=""):
 
 
 def http(path, method="GET", body=None, headers=None, raw=False,
-         base=BASE, no_redirect=False):
+         base=BASE, no_redirect=False, context=None):
     hdrs = dict(headers or {})
     if COOKIE:
         hdrs["Cookie"] = COOKIE
     req = urllib.request.Request(
         base + path, method=method,
         data=body, headers=hdrs)
-    opener = _NO_REDIRECT_OPENER if no_redirect \
-        else urllib.request.build_opener()
+    if context is not None:
+        handlers = [urllib.request.HTTPSHandler(context=context)]
+        if no_redirect:
+            handlers.append(_NoRedirect())
+        opener = urllib.request.build_opener(*handlers)
+    else:
+        opener = _NO_REDIRECT_OPENER if no_redirect \
+            else urllib.request.build_opener()
     try:
         with opener.open(req, timeout=60) as resp:
             data = resp.read()
@@ -86,12 +96,35 @@ def http(path, method="GET", body=None, headers=None, raw=False,
         return exc.code, dict(exc.headers), exc.read()
 
 
-def login(base=BASE, username="admin", password="admin"):
+def https(path, method="GET", body=None, headers=None, base=HTTPS_BASE,
+          no_redirect=False):
+    """走自签证书的 HTTPS（测试用，不校验证书）。"""
+    return http(path, method, body, headers, base=base,
+                no_redirect=no_redirect, context=UNVERIFIED)
+
+
+def https_unreachable(path):
+    """HTTPS 口没在监听：连不上即为 True（HTTP 状态码也算能连上）。"""
+    try:
+        req = urllib.request.Request(HTTPS_BASE + path, method="GET")
+        with urllib.request.build_opener(
+                urllib.request.HTTPSHandler(
+                    context=UNVERIFIED)).open(req, timeout=10) as resp:
+            resp.read()
+        return False
+    except urllib.error.HTTPError:
+        return False
+    except Exception:
+        return True
+
+
+def login(base=BASE, username="admin", password="admin", context=None):
     """登录并把会话 cookie 存进全局 COOKIE；返回 (status, data)。"""
     global COOKIE
     status, hdrs, data = http_json(
         "/api/login", method="POST",
-        body={"username": username, "password": password}, base=base)
+        body={"username": username, "password": password}, base=base,
+        context=context)
     set_cookie = hdrs.get("Set-Cookie") or ""
     token = None
     for part in set_cookie.split(";"):
@@ -104,17 +137,22 @@ def login(base=BASE, username="admin", password="admin"):
     return status, data
 
 
-def http_json(path, method="GET", body=None, base=BASE):
+def http_json(path, method="GET", body=None, base=BASE, context=None):
     headers = {}
     raw = None
     if body is not None:
         raw = json.dumps(body).encode("utf-8")
         headers["Content-Type"] = "application/json"
-    status, hdrs, data = http(path, method, raw, headers, base=base)
+    status, hdrs, data = http(path, method, raw, headers, base=base,
+                              context=context)
     try:
         return status, hdrs, json.loads(data.decode("utf-8"))
     except ValueError:
         return status, hdrs, {"_raw": data[:200]}
+
+
+def https_json(path, method="GET", body=None, base=HTTPS_BASE):
+    return http_json(path, method, body, base=base, context=UNVERIFIED)
 
 
 def start_server(wipe=True):
@@ -165,6 +203,7 @@ def main():
         stop_server(proc)
     try:
         run_large_epub_phase()
+        run_https_phase()
     finally:
         _cleanup_fake_vol()
     failed = [c for c in CHECKS if not c[1]]
@@ -787,6 +826,77 @@ def run_large_epub_phase():
         stop_server(proc)
         shutil.rmtree(LARGE_BOOKS_FAKE, ignore_errors=True)
         shutil.rmtree(LARGE_DATA, ignore_errors=True)
+
+
+def run_https_phase():
+    """HTTPS 监听口（1.0.11）：没证书只起 HTTP；放好自签证书重启后
+    https 能打开登录页、能登录，http 照常；删掉证书重启后 https 又
+    不起、http 照常。"""
+    global COOKIE
+    tls_dir = os.path.join(DATA_DIR, "tls")
+    cert = os.path.join(tls_dir, "cert.pem")
+    key = os.path.join(tls_dir, "key.pem")
+
+    def _gen_cert():
+        os.makedirs(tls_dir, exist_ok=True)
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048",
+             "-keyout", key, "-out", cert, "-days", "365", "-nodes",
+             "-subj", "/CN=localhost"],
+            check=True, capture_output=True)
+
+    # 没证书：只起 HTTP，https 口不通，设置页报证书不存在。
+    proc = start_server()
+    try:
+        status, data = login()
+        check("https phase: login ok (no cert)", status == 200
+              and data.get("ok") is True, "(%d)" % status)
+        status, _h, data = http_json("/api/settings")
+        h = data.get("https") or {}
+        check("https disabled without cert files",
+              h.get("enabled") is False
+              and "证书文件不存在" in (h.get("error") or ""),
+              "(%s)" % h)
+        check("https port closed without cert files",
+              https_unreachable("/login"))
+    finally:
+        stop_server(proc)
+
+    # 有证书：重启后 https 能打开登录页、能登录，http 照常。
+    _gen_cert()
+    proc = start_server(wipe=False)
+    try:
+        # 旧会话重启后仍有效，先清掉 cookie 再测未登录的登录页。
+        COOKIE = ""
+        status, _h, data = https("/login")
+        check("https GET /login -> 200 + 登录表单",
+              status == 200 and "login-btn".encode("utf-8") in data,
+              "(%d)" % status)
+        status, data = login(base=HTTPS_BASE, context=UNVERIFIED)
+        check("https login admin/admin -> 200",
+              status == 200 and data.get("ok") is True, "(%d)" % status)
+        status, _h, data = https_json("/api/settings")
+        h = data.get("https") or {}
+        check("https enabled with cert files",
+              h.get("enabled") is True and h.get("port") == HTTPS_PORT
+              and h.get("error") == "", "(%s)" % h)
+        status, _h, _d = http("/login")
+        check("http still serves /login with https up",
+              status == 200, "(%d)" % status)
+    finally:
+        stop_server(proc)
+
+    # 删掉证书再重启：https 又不起，http 照常。
+    shutil.rmtree(tls_dir, ignore_errors=True)
+    proc = start_server(wipe=False)
+    try:
+        check("https port closed after cert removed",
+              https_unreachable("/login"))
+        status, _h, _d = http("/login")
+        check("http still serves /login after cert removed",
+              status == 200, "(%d)" % status)
+    finally:
+        stop_server(proc)
 
 
 if __name__ == "__main__":

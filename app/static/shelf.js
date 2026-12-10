@@ -24,6 +24,11 @@
   var newUserEl = document.getElementById('new-user');
   var newPassEl = document.getElementById('new-pass');
   var accountStatus = document.getElementById('account-status');
+  var httpsCard = document.getElementById('https-card');
+  var httpsPortEl = document.getElementById('https-port');
+  var tlsCertEl = document.getElementById('tls-cert');
+  var tlsKeyEl = document.getElementById('tls-key');
+  var httpsStatus = document.getElementById('https-status');
   var continueStrip = document.getElementById('continue-strip');
   var historySection = document.getElementById('history-section');
   var historyList = document.getElementById('history-list');
@@ -116,12 +121,23 @@
       });
   }
 
+  function renderHttpsStatus(h) {
+    if (!h) { httpsStatus.textContent = ''; return; }
+    httpsStatus.textContent = h.enabled
+      ? ('已启用：HTTPS 端口 ' + h.port + '（改完设置要重启应用才生效）')
+      : ('未启用：' + (h.error || ''));
+  }
+
   function loadSettings() {
     return apiFetch('/api/settings')
       .then(function (r) { return r.json().catch(function () { return {}; }); })
       .then(function (data) {
         var folder = data.book_folder || '';
         folderInput.value = folder;
+        if (data.https_port != null) { httpsPortEl.value = data.https_port; }
+        if (data.tls_cert != null) { tlsCertEl.value = data.tls_cert; }
+        if (data.tls_key != null) { tlsKeyEl.value = data.tls_key; }
+        renderHttpsStatus(data.https);
         if (!folder || data.error || data.readable === false) {
           setupCard.classList.remove('hidden');
           if (data.error) { setupStatus.textContent = data.error; }
@@ -497,12 +513,16 @@
     apiFetch('/api/settings', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ book_folder: folder })
+      body: JSON.stringify({ book_folder: folder,
+                             https_port: httpsPortEl.value.trim(),
+                             tls_cert: tlsCertEl.value.trim(),
+                             tls_key: tlsKeyEl.value.trim() })
     })
       .then(function (r) { return r.json().catch(function () { return { ok: false, error: '服务器返回异常' }; }); })
       .then(function (data) {
         if (data.ok) {
           setupStatus.textContent = data.readable ? ('已保存，共找到 ' + (data.count || 0) + ' 本书') : '已保存，但该路径不可读，请检查权限';
+          renderHttpsStatus(data.https);
           showToast('已保存');
           loadBooks();
         } else {
@@ -556,6 +576,7 @@
     e.preventDefault();
     setupCard.classList.remove('hidden');
     accountCard.classList.remove('hidden');
+    httpsCard.classList.remove('hidden');
     setupCard.scrollIntoView({ behavior: 'smooth', block: 'center' });
     folderInput.focus();
   });
@@ -592,11 +613,12 @@
     });
   }
 
-  // 设置页“返回书架”：收起两张设置卡，回到顶部。
+  // 设置页“返回书架”：收起三张设置卡，回到顶部。
   document.querySelectorAll('.back-home-btn').forEach(function (btn) {
     btn.addEventListener('click', function () {
       setupCard.classList.add('hidden');
       accountCard.classList.add('hidden');
+      httpsCard.classList.add('hidden');
       window.scrollTo({ top: 0, behavior: 'smooth' });
     });
   });

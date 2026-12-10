@@ -11,6 +11,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -773,6 +774,146 @@ class TestAuth(unittest.TestCase):
             saved = json.load(fh)
         self.assertEqual(saved.get("book_folder"), FIXTURES)
         self.assertNotIn("newpass123", json.dumps(saved))
+
+
+class TestHttps(unittest.TestCase):
+    """HTTPS 监听口（1.0.11）：证书加载、端口冲突、路径校验、配置存取。"""
+
+    def setUp(self):
+        self.tls_dir = os.path.join(appmod.DATA_DIR, "tls")
+        os.makedirs(self.tls_dir, exist_ok=True)
+        self.cert = os.path.join(self.tls_dir, "cert.pem")
+        self.key = os.path.join(self.tls_dir, "key.pem")
+        self._saved = {k: appmod._config.get(k)
+                       for k in ("https_port", "tls_cert", "tls_key")}
+        with appmod._config_lock:
+            appmod._config["https_port"] = 18093
+            appmod._config["tls_cert"] = self.cert
+            appmod._config["tls_key"] = self.key
+
+    def tearDown(self):
+        with appmod._config_lock:
+            for key, value in self._saved.items():
+                if value is None:
+                    appmod._config.pop(key, None)
+                else:
+                    appmod._config[key] = value
+        shutil.rmtree(self.tls_dir, ignore_errors=True)
+
+    def _gen(self, cert=None, key=None, cn="localhost"):
+        cert = cert or self.cert
+        key = key or self.key
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048",
+             "-keyout", key, "-out", cert, "-days", "365", "-nodes",
+             "-subj", "/CN=%s" % cn],
+            check=True, capture_output=True)
+        return cert, key
+
+    def test_valid_cert_enables_https(self):
+        self._gen()
+        ctx, error = appmod.load_tls_context()
+        self.assertIsNotNone(ctx)
+        self.assertEqual(error, "")
+        status = appmod.https_status()
+        self.assertTrue(status["enabled"])
+        self.assertEqual(status["port"], 18093)
+        self.assertEqual(status["error"], "")
+
+    def test_missing_cert_disables(self):
+        self._gen()
+        os.remove(self.cert)
+        ctx, error = appmod.load_tls_context()
+        self.assertIsNone(ctx)
+        self.assertIn("证书文件不存在", error)
+        self.assertIn(self.cert, error)
+        self.assertFalse(appmod.https_status()["enabled"])
+
+    def test_missing_key_disables(self):
+        self._gen()
+        os.remove(self.key)
+        ctx, error = appmod.load_tls_context()
+        self.assertIsNone(ctx)
+        self.assertIn("密钥文件不存在", error)
+
+    def test_bad_cert_disables(self):
+        self._gen()
+        with open(self.cert, "w", encoding="utf-8") as fh:
+            fh.write("not a certificate\n")
+        ctx, error = appmod.load_tls_context()
+        self.assertIsNone(ctx)
+        self.assertIn("证书加载失败", error)
+
+    def test_mismatched_key_disables(self):
+        cert2 = os.path.join(self.tls_dir, "cert2.pem")
+        key2 = os.path.join(self.tls_dir, "key2.pem")
+        self._gen(cert2, key2)
+        self._gen()
+        with appmod._config_lock:
+            appmod._config["tls_key"] = key2
+        ctx, error = appmod.load_tls_context()
+        self.assertIsNone(ctx)
+        self.assertIn("证书加载失败", error)
+
+    def test_port_conflict_rejected(self):
+        self._gen()
+        with appmod._config_lock:
+            appmod._config["https_port"] = 18099  # KELE_PORT
+        ctx, error = appmod.load_tls_context()
+        self.assertIsNone(ctx)
+        self.assertIn("HTTPS 端口不能与 HTTP 端口相同", error)
+
+    def test_validate_tls_path(self):
+        self._gen()
+        canonical, error = appmod.validate_tls_path(self.cert)
+        self.assertEqual(error, "")
+        self.assertEqual(canonical, os.path.realpath(self.cert))
+        # 不存在的文件。
+        _c, error = appmod.validate_tls_path(
+            os.path.join(self.tls_dir, "nope.pem"))
+        self.assertIn("证书文件不存在", error)
+        # 数据目录外的路径。
+        outside = "/tmp/kele-test-outside.pem"
+        with open(outside, "w", encoding="utf-8") as fh:
+            fh.write("x")
+        try:
+            _c, error = appmod.validate_tls_path(outside)
+            self.assertIn("须放在 NAS 存储卷", error)
+        finally:
+            os.remove(outside)
+        # 相对路径。
+        _c, error = appmod.validate_tls_path("tls/cert.pem")
+        self.assertIn("须是绝对路径", error)
+        # 空表示默认。
+        canonical, error = appmod.validate_tls_path("")
+        self.assertEqual((canonical, error), ("", ""))
+
+    def test_config_roundtrip(self):
+        self._gen()
+        with appmod._config_lock:
+            appmod._config["https_port"] = 18443
+        appmod.save_config()
+        with open(appmod.CONFIG_PATH, encoding="utf-8") as fh:
+            saved = json.load(fh)
+        self.assertEqual(saved["https_port"], 18443)
+        self.assertEqual(saved["tls_cert"], self.cert)
+        self.assertEqual(saved["tls_key"], self.key)
+        # 重新加载：文件里的值能读回来。
+        with appmod._config_lock:
+            appmod._config.pop("https_port", None)
+            appmod._config.pop("tls_cert", None)
+            appmod._config.pop("tls_key", None)
+        appmod.load_config()
+        self.assertEqual(appmod._config["https_port"], 18443)
+        self.assertEqual(appmod._config["tls_cert"], self.cert)
+        self.assertEqual(appmod._config["tls_key"], self.key)
+
+    def test_https_status_shape(self):
+        status = appmod.https_status()
+        self.assertEqual(set(status.keys()), {"enabled", "port", "error"})
+        self.assertIsInstance(status["enabled"], bool)
+        self.assertIsInstance(status["port"], int)
+        self.assertIsInstance(status["error"], str)
 
 
 if __name__ == "__main__":

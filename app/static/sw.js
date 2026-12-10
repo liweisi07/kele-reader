@@ -5,7 +5,7 @@
  // 改版本号时务必同步改这里；verify_fpk 会校验缓存名含当前版本。
  // 同一版本号重打新构建时也要改后缀（1.0.7b）：否则浏览器认不出
  // sw.js 变了，旧缓存的 reader.js/shelf.js 会一直用到。
-var CACHE_NAME = 'kele-v1.0.10';
+var CACHE_NAME = 'kele-v1.0.11';
 // 只预缓存公开静态资源；/ 与 /read 要登录，不预缓存（登录页
 // 不能缓存到 / 下面），页面一律走网络。
 var APP_SHELL = [
