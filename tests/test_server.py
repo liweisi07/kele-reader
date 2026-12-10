@@ -760,6 +760,30 @@ class TestAuth(unittest.TestCase):
             saved["auth"]["password_hash"],
             hashlib.sha256(b"admin").hexdigest())
 
+    def test_rename_session_user_syncs_username(self):
+        # 1.0.13 回归：改账号名后，会话里记的账号名必须同步，否则同一
+        # 会话里再改密码会拿旧账号名去验，永远报“当前密码不对”。
+        token = appmod.create_session("admin")
+        self.assertEqual(appmod.validate_session(token), "admin")
+        appmod.rename_session_user(token, "kele2")
+        self.assertEqual(appmod.validate_session(token), "kele2")
+        # token 为空或不存在不崩；同名不改。
+        appmod.rename_session_user(None, "x")
+        appmod.rename_session_user("bogus", "x")
+        appmod.rename_session_user(token, "kele2")
+        self.assertEqual(appmod.validate_session(token), "kele2")
+
+    def test_stale_session_username_fails_verify(self):
+        # 根因演示：会话在改名前建成（记 admin），改名后配置里是
+        # kele2；拿会话里的旧账号名验新密码永远失败，必须按配置里
+        # 的当前账号名验。
+        token = appmod.create_session("admin")
+        appmod.set_auth("kele2", "PW456")
+        self.assertFalse(appmod.verify_login("admin", "PW456"))
+        self.assertTrue(appmod.verify_login(
+            appmod.get_auth()["username"], "PW456"))
+        self.assertEqual(appmod.validate_session(token), "admin")
+
     def test_change_password_preserves_config_and_progress(self):
         # 改密码只动 auth 段：书库与进度必须原样保留。
         with appmod._config_lock:

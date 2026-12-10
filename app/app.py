@@ -59,7 +59,7 @@ STATIC_DIR = os.path.join(APP_DIR, "static")
 sys.path.insert(0, VENDOR_DIR)
 sys.path.insert(0, APP_DIR)
 
-VERSION = "1.0.12"
+VERSION = "1.0.13"
 APPNAME = "kele-reader"
 DEFAULT_PORT = 18090
 DEFAULT_HTTPS_PORT = 18093
@@ -599,6 +599,21 @@ def destroy_session(token):
     with _sessions_lock:
         gone = _sessions.pop(token, None) is not None
     if gone:
+        save_sessions()
+
+
+def rename_session_user(token, username):
+    """改账号后同步当前会话里记的账号名，否则下次再改密码时
+    会话里的旧账号名与配置里的新账号名对不上。"""
+    if not token:
+        return
+    changed = False
+    with _sessions_lock:
+        sess = _sessions.get(token)
+        if sess and sess.get("username") != username:
+            sess["username"] = username
+            changed = True
+    if changed:
         save_sessions()
 
 
@@ -1721,11 +1736,14 @@ class Handler(BaseHTTPRequestHandler):
         current = data.get("current_password")
         new_username = data.get("new_username")
         new_password = data.get("new_password")
+        confirm = data.get("new_password_confirm")
         if (not isinstance(current, str)
                 or not isinstance(new_password, str)):
             send_json(self, {"ok": False, "error": "参数无效"}, status=400)
             return
-        if not verify_login(user, current):
+        # 按配置里的当前账号名验密码：改过账号名后，会话里记的仍是旧
+        # 账号名，用它去验会永远报“当前密码不对”。
+        if not verify_login(get_auth()["username"], current):
             send_json(self, {"ok": False, "error": "当前密码不对"},
                       status=401)
             return
@@ -1733,11 +1751,18 @@ class Handler(BaseHTTPRequestHandler):
             send_json(self, {"ok": False, "error": "新密码不能为空"},
                       status=400)
             return
+        # 新密码输两遍确认：字段缺失视为老客户端，不挡；带了就必须一致。
+        if confirm is not None and confirm != new_password:
+            send_json(self, {"ok": False, "error": "两次输入的新密码不一致"},
+                      status=400)
+            return
         username = (new_username.strip()
                     if isinstance(new_username, str)
-                    and new_username.strip() else user)
+                    and new_username.strip() else get_auth()["username"])
         set_auth(username, new_password)
-        # 只保留当前会话，其它设备/浏览器要重新登录。
+        # 只保留当前会话，其它设备/浏览器要重新登录；并把当前会话里记
+        # 的账号名同步成新账号名。
+        rename_session_user(self._session_token(), username)
         destroy_other_sessions(self._session_token())
         send_json(self, {"ok": True, "username": username})
 
@@ -1799,7 +1824,9 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(current, str):
             send_json(self, {"ok": False, "error": "参数无效"}, status=400)
             return
-        if not verify_login(user, current):
+        # 和改密码一样，按配置里的当前账号名验（改过账号名后会话里记
+        # 的仍是旧账号名，用它去验会永远报“当前密码不对”）。
+        if not verify_login(get_auth()["username"], current):
             send_json(self, {"ok": False, "error": "当前密码不对"},
                       status=401)
             return

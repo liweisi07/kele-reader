@@ -639,6 +639,52 @@ def run_auth_flow_checks(big_pdf):
               "new_username": "", "new_password": "admin"})
     check("change password back to admin -> 200", status == 200
           and data.get("ok") is True, "(%d)" % status)
+    # 1.0.13 回归：同一会话里先改账号名+密码，再改一次密码必须成功
+    # （旧 bug：会话里记的仍是旧账号名，第二次总报“当前密码不对”）。
+    status, _h, data = http_json(
+        "/api/change-password", method="POST",
+        body={"current_password": "admin",
+              "new_username": "kele2", "new_password": "PW456",
+              "new_password_confirm": "PW456"})
+    check("rename admin->kele2 + password in same session -> 200",
+          status == 200 and data.get("ok") is True
+          and data.get("username") == "kele2",
+          "(%d %s)" % (status, data))
+    # 两次输入的新密码不一致 → 400，什么都不改。
+    status, _h, data = http_json(
+        "/api/change-password", method="POST",
+        body={"current_password": "PW456",
+              "new_username": "", "new_password": "PW789",
+              "new_password_confirm": "PW788"})
+    check("new password confirm mismatch -> 400",
+          status == 400
+          and data.get("error") == "两次输入的新密码不一致",
+          "(%d %s)" % (status, data.get("error")))
+    # 同一会话再改一次：旧代码这里会 401“当前密码不对”。
+    status, _h, data = http_json(
+        "/api/change-password", method="POST",
+        body={"current_password": "PW456",
+              "new_username": "", "new_password": "PW789",
+              "new_password_confirm": "PW789"})
+    check("same session second change after rename -> 200",
+          status == 200 and data.get("ok") is True, "(%d)" % status)
+    # 不带确认字段（老客户端）也能改。
+    status, _h, data = http_json(
+        "/api/change-password", method="POST",
+        body={"current_password": "PW789",
+              "new_username": "kele2", "new_password": "admin"})
+    check("change without confirm field (old client) -> 200",
+          status == 200 and data.get("ok") is True, "(%d)" % status)
+    status, data = login(username="kele2", password="admin")
+    check("login kele2/admin after rename round-trip -> 200",
+          status == 200 and data.get("ok") is True, "(%d)" % status)
+    status, _h, data = http_json(
+        "/api/change-password", method="POST",
+        body={"current_password": "admin",
+              "new_username": "admin", "new_password": "admin",
+              "new_password_confirm": "admin"})
+    check("rename back kele2->admin -> 200",
+          status == 200 and data.get("ok") is True, "(%d)" % status)
     status, data = login()
     check("login admin/admin restored -> 200", status == 200
           and data.get("ok") is True, "(%d)" % status)
@@ -1053,6 +1099,15 @@ def run_totp_phase():
         status, data = login_with_code(_test_totp_code(secret))
         check("login right code again -> 200",
               status == 200 and data.get("ok") is True, "(%d)" % status)
+        # 1.0.13 回归：改账号名后，同一会话里关 2FA 必须成功
+        # （旧 bug：关 2FA 也拿会话里的旧账号名验密码）。
+        status, _h, data = http_json(
+            "/api/change-password", method="POST",
+            body={"current_password": "admin",
+                  "new_username": "kele2", "new_password": "PW456",
+                  "new_password_confirm": "PW456"})
+        check("totp phase: rename admin->kele2 -> 200",
+              status == 200 and data.get("ok") is True, "(%d)" % status)
         status, _h, data = http_json(
             "/api/totp/disable", method="POST",
             body={"current_password": "wrong",
@@ -1062,15 +1117,22 @@ def run_totp_phase():
               "(%d %s)" % (status, data.get("error")))
         status, _h, data = http_json(
             "/api/totp/disable", method="POST",
-            body={"current_password": "admin", "code": "000000"})
+            body={"current_password": "PW456", "code": "000000"})
         check("totp disable wrong code -> 401",
               status == 401 and data.get("error") == "验证码不对",
               "(%d %s)" % (status, data.get("error")))
         status, _h, data = http_json(
             "/api/totp/disable", method="POST",
-            body={"current_password": "admin",
+            body={"current_password": "PW456",
                   "code": _test_totp_code(secret)})
         check("totp disable right password+code -> 200",
+              status == 200 and data.get("ok") is True, "(%d)" % status)
+        status, _h, data = http_json(
+            "/api/change-password", method="POST",
+            body={"current_password": "PW456",
+                  "new_username": "admin", "new_password": "admin",
+                  "new_password_confirm": "admin"})
+        check("totp phase: rename back kele2->admin -> 200",
               status == 200 and data.get("ok") is True, "(%d)" % status)
         status, _h, data = http_json("/api/settings")
         check("totp disabled after disable, 0 codes left",

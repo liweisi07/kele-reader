@@ -23,6 +23,7 @@
   var curPassEl = document.getElementById('cur-pass');
   var newUserEl = document.getElementById('new-user');
   var newPassEl = document.getElementById('new-pass');
+  var newPassConfirmEl = document.getElementById('new-pass-confirm');
   var accountStatus = document.getElementById('account-status');
   var httpsCard = document.getElementById('https-card');
   var httpsPortEl = document.getElementById('https-port');
@@ -564,13 +565,15 @@
     var cur = curPassEl.value;
     var nu = newUserEl.value.trim();
     var np = newPassEl.value;
+    var npc = newPassConfirmEl.value;
     if (!cur) { accountStatus.textContent = '请先输入当前密码'; return; }
     if (!np) { accountStatus.textContent = '新密码不能为空'; return; }
+    if (np !== npc) { accountStatus.textContent = '两次输入的新密码不一致'; return; }
     accountStatus.textContent = '保存中…';
     apiFetch('/api/change-password', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ current_password: cur, new_username: nu, new_password: np })
+      body: JSON.stringify({ current_password: cur, new_username: nu, new_password: np, new_password_confirm: npc })
     })
       .then(function (r) { return r.json().catch(function () { return { ok: false, error: '服务器返回异常' }; }); })
       .then(function (data) {
@@ -579,6 +582,7 @@
           curPassEl.value = '';
           newUserEl.value = '';
           newPassEl.value = '';
+          newPassConfirmEl.value = '';
           showToast('账号密码已保存');
         } else {
           accountStatus.textContent = data.error || '保存失败';
